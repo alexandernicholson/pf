@@ -64,13 +64,30 @@ flowchart TB
     style T2 fill:#FFF7FA,stroke:#F9A8D4,color:#1E293B,stroke-width:1.5px
 ```
 
+## Screening Modes
+
+`pf` uses a two-tier conformal cascade: a fast Neural Engine (ANE) screener
+handles clearly clean text and high-confidence PII directly, while deferring
+ambiguous spans (`±256`-token slices) to the full 1.5B MoE model. Choose the
+accuracy/speed operating point with `--screen-mode`:
+
+| Mode | Cascade F1 (vs 1.5B) | Span Recall | Behavior | Best For |
+|---|---:|---:|---|---|
+| **`strict` (default)** | **`99.965%`** | `99.945%` | Conservative clean-skip + high-certainty direct ANE PII; defers all borderline spans to the 1.5B MoE | Production PII redaction & LLM proxies |
+| **`fast`** | `99.915%` | `99.867%` | Broader clean-skip and direct-PII fast-exit (`~1.5×` more PII resolved on ANE) | High-throughput APIs & log pipelines |
+| **`turbo`** | `99.797%` | `99.729%` | Aggressive direct-PII fast-exit (resolves ~49% of 55%-PII traffic 100% on ANE) | Ultra-low-latency guardrails & bulk screening |
+| `ultra` | `99.99%+` | `99.99%+` | Ultra-conservative clean-skip only (zero direct ANE PII; every flagged span goes to 1.5B) | Maximum-conservatism compliance |
+
+Use `--no-screen` to always run the full 1.5B Metal+SME2 model, or `--exact` for
+bit-identical output with the reference CPU implementation.
+
 ## Benchmarks (Apple M4 Max, High Power Mode)
 
-Paired end-to-end throughput (`tok/s` and `req/s`) comparing the ANE Engram
-Cascade against original CPU `pf` (`pf_orig`, SME2+int8). HTTP rows are **100%
+Paired end-to-end throughput (`tok/s` and `req/s`) comparing `pf` against the
+original CPU-only SME2+int8 baseline (`pf_orig`). HTTP rows measure **100%
 unique uncached requests (`--no-seg-cache`, ~71 tok/req)** unless noted. See
-[docs/benchmarks.md](docs/benchmarks.md) for detailed breakdowns and historical
-runs.
+[docs/benchmarks.md](docs/benchmarks.md) for per-category accuracy and
+additional hardware benchmarks.
 
 | Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.97%` F1)** | `./pf --screen-mode fast` (`99.92%` F1) | `./pf --screen-mode turbo` (`99.80%` F1) |
 |---|---:|---:|---:|---:|---:|
