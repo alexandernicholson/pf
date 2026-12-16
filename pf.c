@@ -3978,7 +3978,50 @@ int main(int argc, char **argv) {
             t1 = now_ms();
             for (;;) {
                 pthread_mutex_lock(&sq.mu);
-                while (!sq.head && !sq.done) pthread_cond_wait(&sq.cv, &sq.mu);
+                for (;;) {
+                    size_t qtok = 0;
+                    for (AneChunk *c = sq.head; c; c = c->next) qtok += c->ntok;
+                    /* Wait for >=32k flagged tokens (full GPU roofline!) unless ANE is done,
+                     * or wake early once to overlap lazy Metal init with ANE screening! */
+                    if (sq.done || qtok >= 32768 || (!engine_ready && sq.head != NULL)) break;
+                    pthread_cond_wait(&sq.cv, &sq.mu);
+                }
+                if (!engine_ready && sq.head != NULL && !sq.done) {
+                    /* Lazy-init Metal+SME2 now while ANE keeps filling the queue to >=32k tok! */
+                    pthread_mutex_unlock(&sq.mu);
+                    size_t max_doc_tok = 0;
+                    for (size_t dd = 0; dd < ndoc; dd++)
+                        if (docs[dd].tk.n > max_doc_tok) max_doc_tok = docs[dd].tk.n;
+                    int eff_cap = batch_tok < n_ctx ? n_ctx : batch_tok;
+                    int eff_rope = (int)(max_doc_tok < (size_t)n_ctx ? max_doc_tok : (size_t)n_ctx);
+                    if (g_metal) {
+                        model_load(model_dir, 0);
+                        if (g_has_trim) trim_apply();
+                        viterbi_init();
+                        engine_init(n_ctx, eff_cap, eff_rope);
+                        if (!g_metal) {
+                            weights_prepare(model_dir, exact, 0);
+                            engine_init(n_ctx, eff_cap, eff_rope);
+                        } else if (sme2_usable() && !exact && !calib && want_hetero != 0) {
+                            weights_prepare(model_dir, 0, 0);
+                            int cpu_cap = 8192 < n_ctx ? n_ctx : 8192;
+                            free(R.rc); free(R.rs); free(R.lp); free(R.pos); free(R.sst); free(R.sen); free(g_bids);
+                            buf_alloc(cpu_cap);
+                            rope_init(eff_rope);
+                            g_bids = malloc((size_t)cpu_cap * 4);
+                            g_hetero = 1;
+                        }
+                    } else {
+                        int will_pack = (!exact && sme2_usable()) || g_q8;
+                        model_load(model_dir, !will_pack);
+                        weights_prepare(model_dir, exact, 0);
+                        viterbi_init();
+                        engine_init(n_ctx, eff_cap, eff_rope);
+                    }
+                    engine_ready = 1;
+                    t1 = now_ms();
+                    continue;
+                }
                 /* Coalesce all currently queued chunks into one fat batch for peak GPU utilization */
                 AneChunk *ch_head = sq.head;
                 sq.head = sq.tail = NULL;

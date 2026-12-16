@@ -21,18 +21,20 @@ Max. On Apple Silicon (M4 Max), the default path combines:
   attention, ~108k GPU tok/s) running **heterogeneously alongside CPU SME2**
   (~118.7k tok/s forward, ~84.2k tok/s end-to-end, **higher exact agreement**
   than int8 SME2: 98.00% vs 97.45% doc exact, 99.8% tag F1).
-- **Direct Apple Neural Engine (ANE) `v3` Engram-33 Conformal Cascade** (`pf_ane.m`,
+- **Direct Apple Neural Engine (ANE) `v3.5` Engram-34 + Decoupled FoK Conformal Cascade** (`pf_ane.m`,
   optional when `model/pf_screener_*` is present): bypasses CoreML via
-  `AppleNeuralEngine.framework` over wired `IOSurface`s (`1.01M tok/s` raw ANE
-  FP16 / `1.19M tok/s` W8A8, `0.48 ms` C=1 clean HTTP), combining a 3-layer
+  `AppleNeuralEngine.framework` over wired `IOSurface`s (`0.91–1.01M tok/s` raw
+  ANE FP16 / `1.19M tok/s` W8A8, `0.30 ms` B=1), combining a 3-layer
   `ALiBi-CCA` (`C=256`) + **FactorEngram/Chorus** (`67.1M`-param 6-head
   bidirectional N-gram conditional memory table, `66 MiB` lossless INT8 mmap) +
-  folded 24-dim byte/orthographic prior + full **33-class BIOES** head,
-  **window-level selective routing (`±256` tok slices on long docs)**, and
-  **overlapped tri-engine streaming** (`ANE || Metal GPU + CPU SME2`). Lifts
-  HTTP `--serve` `C=32` clean throughput to **2,931 req/s (`6.3×`)**, `C=32`
-  10%-PII to **2,236 req/s (`4.9×`)**, and 815k-tok unseen clean CLI batches to
-  **262k–539k tok/s E2E (`6.2×–12.8×`)** at `99.96%` cascade F1.
+  folded 24-dim byte/orthographic prior + **33-class BIOES** head + a
+  **34th Decoupled Type-2 Feeling-of-Knowing (FoK) channel** (warm-started with
+  ArtRL-inspired counterfactual `ArtDistill` hard pairs), **window-level
+  selective routing (`±256` tok slices)**, and **fat-batch coalesced tri-engine
+  streaming** (`ANE || Metal GPU + CPU SME2`). Lifts 815k-tok unseen clean CLI
+  batches to **278k–443k tok/s E2E (`6.6×–10.5×`)** (`fast`/`thr 0.0`, `99.91%`
+  F1), `batch_2k` (70% PII) to **`1,694 ms` (`94k tok/s` E2E)**, and HTTP
+  `--serve` `C=32` clean up to **2,060–2,931 req/s (`5.2×–6.3×`)**.
 - **Pre-packed mmap weight & tokenizer caches**, lazy paging (~46–63 ms warm
   single-email CLI), sparse O(33) BIOES Viterbi (~20× faster decode), and an
   adaptive-linger HTTP/1.1 keep-alive server.
@@ -231,59 +233,62 @@ paired runs on 2,000 diverse docs (159,240 tokens, English/logs/Japanese/emoji):
 | `./pf --no-hetero` (Metal BF16+FP32) | 62.7 ms | 318.2 ms | 103.2k tok/s (108k GPU) | 2,048 ms (77.8k) | 1.4 ms | **98.05%** (99.78%) |
 | **`./pf --no-screen`** (Metal+SME2 BF16) | 62.8 ms | 309.8 ms | **118.7k tok/s** | **1,891 ms (84.2k)** | 1.4 ms | **98.00%** (99.78%) |
 
-## Direct Apple Neural Engine (ANE) `v3` Engram-33 Conformal Cascade
+## Direct Apple Neural Engine (ANE) `v3.5` Engram-34 + Decoupled FoK Cascade
 
 When `model/pf_screener_{b1,b16}.mlmodelc`, `model/pf_screener_emb.f16` (98 MiB
 folded teacher embedding + 24-dim byte/orthographic prior),
 `model/pf_screener_canon.u32` (782 KiB NFKC/lowercased tokenizer compression),
 `model/pf_screener_engram.q8` (66 MiB lossless INT8+FP16 67.1M-param N-gram
 table), and `model/pf_screener.json` are present, [pf_ane.m](pf_ane.m) executes
-a **69.0M-parameter** (`1.87M` active ANE backbone + `67.1M` conditional memory)
-3-layer `ALiBi-CCA` (`C=256`) + **FactorEngram / Chorus** 33-class BIOES model
-directly on the Apple Neural Engine (backward-compatible with v1/v2 9-channel
-binary screeners):
+a **69.0M-parameter** (`1.90M` active ANE backbone + `67.1M` conditional memory)
+3-layer `ALiBi-CCA` (`C=256`) + **FactorEngram / Chorus** 33-class BIOES +
+**34th Decoupled Type-2 Feeling-of-Knowing (FoK) channel** directly on the Apple
+Neural Engine (backward-compatible with v1/v2 9-ch and v3 33-ch models):
 
 - **Bypasses CoreML at runtime** via `AppleNeuralEngine.framework`
   (`_ANEInMemoryModel` + `_ANEClient` `doEvaluateDirectWithModel:`) over
   pre-mapped wired `IOSurface`s with prefetched ARM NEON INT8→FP16 Engram
-  gather (`~53 ms` across 815k tokens), NEON `8×8` FP16 transpose, and an exact
-  `log(32)` upper-bound `expf` bypass: **~9–14 ms** cached load, **1.01M tok/s**
-  raw ANE FP16 (`1.19M tok/s` M4 W8A8), and **100.000% 33-class argmax parity**
-  between PyTorch FP32 and CoreML FP16 (`mean_diff = 0.0016`).
-- **Two-Sided Conformal Selective Deferral + Window Routing + Tri-Engine Streaming**:
-  distilled on **45.4M teacher-labeled tokens** (exact 33-class BIOES Viterbi
-  tags + 9-channel soft teacher probabilities + Round-2 hard mining) and
-  calibrated on held-out `calib.bin`:
+  gather, NEON `8×8` FP16 transpose, and exact `log(32)` `expf` bypass:
+  **~11 ms** cached load, **0.30 ms** B=1 latency, and **0.91M–1.01M tok/s** raw
+  ANE FP16 (`1.19M tok/s` M4 W8A8).
+- **ArtDistill + Decoupled Type-2 FoK + Fat-Batch Tri-Engine Streaming**:
+  distilled on **45.4M teacher-labeled tokens** plus 24k ArtRL-inspired
+  counterfactual hard-boundary pairs (`build_artdistill_v35.py`, lifting
+  standalone ANE exact-span F1 to **`89.62%`** — beating half of the 1.5B MoE
+  `NestOne L4/8` probe's `88.71%` at 10× the throughput, with `+5.4 pp`
+  `private_person` precision and `+2.9 pp` `secret` precision). The 34th FoK
+  channel reads `[norm(h), g0_engram_gates, g1_engram_gates, lg33]` with
+  detached gradients and is calibrated on strictly unseen `mine_pool.bin`,
+  giving **`4.4×` more direct-PII fast-exits at `strict`** (`99.961%` unseen
+  cascade F1, `0` extra `expf` calls in C):
   1. Confident clean docs/windows exit directly on ANE (`0` Metal/SME2).
   2. Confident PII docs/windows write 33-class log-probs directly for CPU BIOES
-     Viterbi (`0` Metal/SME2 — e.g. `email.txt` redacts all 7 PII categories
-     character-identically in `1.1 ms`).
+     Viterbi (`0` Metal/SME2).
   3. Ambiguous windows defer only `±256`-token slices on long documents (`79.3%`
      tokens skipped inside a 13.6k-tok haystack with exact output match), while
-     large batches (`>= 65k` tok) overlap ANE screening concurrently with
-     Metal GPU + CPU SME2 via `AneStreamQ`.
+     large batches (`>= 65k` tok) coalesce deferred slices into `>= 32k`-tok fat
+     GPU batches overlapped concurrently with ANE (`AneStreamQ`).
 
 Measured on Apple M4 Max (High Power Mode) vs original `pf` (`pf_orig`):
 
-| Workload | `pf_orig` | `./pf --no-screen` | **`./pf` (`v3 strict`, default)** | `./pf --screen-mode fast` |
+| Workload | `pf_orig` | `./pf --no-screen` | **`./pf` (`strict`, default)** | `./pf --screen-mode fast` |
 |---|---:|---:|---:|---:|
 | **CLI 0% PII (2k docs)** | `3,665 ms` (`39k`) | `1,691 ms` (`83k`) | **`724 ms` (`195k`, `5.06×`, `100%` F1)** | **`604 ms` (`234k`, `6.07×`, `100%` F1)** |
 | **CLI 10% PII (2k docs)** | `3,736 ms` (`F1 96.37%`) | `1,696 ms` (`F1 96.46%`) | **`833 ms` (`173k`, `4.48×`, `F1 97.50%`)** | **`741 ms` (`194k`, `5.04×`, `F1 97.73%`)** |
-| **CLI 50% PII (2k docs)** | `4,029 ms` (`FN=13`) | `1,948 ms` (`FN=12`) | **`1,418 ms` (`110k`, `2.84×`, `FN=11`)** | **`1,395 ms` (`112k`, `2.89×`, `FN=11`)** |
-| **CLI `batch_2k` (70% PII)** | `5,751 ms` (`97.45%` ex) | `1,918 ms` (`98.00%` ex) | **`1,704 ms` (`93k`, `97.85%` ex, `99.76%` F1)** | `1,798 ms` (`97.90%` ex, `99.76%` F1) |
-| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,108 ms` (`262k`, `6.20×`)** | `3,344 ms` (`244k`, `5.76×`; `thr 0.0`: **`1,512 ms` / `539k` / `12.75×`**) |
+| **CLI `batch_2k` (70% PII)** | `4,058–5,751 ms` | `1,891–1,918 ms` | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | **`1,698 ms` (`94k`, `97.90%` ex)** |
+| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,108–3,174 ms` (`257–262k`, `6.1–6.2×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr -2`: `2,069 ms` / `9.31×`; `thr 0`: `1,512–1,842 ms` / `10.5–12.8×`)** |
 | **HTTP `C=1` clean** | `18.81 ms` | `7.43 ms` | **`0.48 ms` (`39×`)** | — |
-| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** | — |
+| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** | **`2,060 req/s`** (`5.2×` paired) |
 | **HTTP `C=32` 10%-PII** | `459 req/s` (`p50 69.2 ms`) | `905 req/s` | **`2,236 req/s` (`p50 7.2 ms`, `4.87×`)** | — |
 
-Unseen 8,183-doc (21,733-span) `test.bin` Cascade F1 (vs 1.5B teacher):
-`ultra` **`99.993%` F1** (`99.986%` R), `strict` **`99.959%` F1** (`71.8%` clean
-handled on ANE + `6.6%` direct-PII), `fast` **`99.906%` F1** (`78.5%` clean +
-`16.0%` direct-PII = `44.1%` total docs handled 100% on ANE even at 55% PII),
-and `--screen-thresh 0.0` **`99.786%` F1** (`99.572%` span R, `89.9%` clean skip).
+Unseen 8,183-doc (21,733-span) `test.bin` `v3.5` Cascade F1 (vs 1.5B teacher):
+`strict` **`99.961%` F1** (`72.5%` clean handled on ANE + `5.7%` direct-PII via
+Decoupled FoK), `fast` **`99.906%` F1** (`79.8%` clean + `10.3%` direct-PII;
+`cleanFP = 21.14%`), and `turbo` **`99.827%` F1** (`17.7%` direct-PII, `46.2%`
+total docs handled 100% on ANE even at 55% PII).
 
-To reproduce or retrain the `v3` Engram-33 cascade offline (PyTorch MPS +
-`coremltools` in a git-ignored `train/.venv`):
+To reproduce or warm-start `v3.5` offline (PyTorch MPS + `coremltools` in a
+git-ignored `train/.venv`):
 
 ```sh
 uv venv --python python3.11 train/.venv
@@ -297,6 +302,8 @@ train/.venv/bin/python train/build_corpus_v2.py
 ./pf --lines --stats --dump-teacher train/data/calib.bin     -f train/data/calib.txt
 ./pf --lines --stats --dump-teacher train/data/test.bin      -f train/data/test.txt
 PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v3.py
+PYTHONPATH=train train/.venv/bin/python -u train/build_artdistill_v35.py
+PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v35.py
 ```
 
 ## SME2 matrix engine (M4 and later)

@@ -130,6 +130,7 @@ static struct {
     char dir[1024];
     float thresh_logit;
     float direct_margin; /* v3: direct-PII conformal margin threshold (>=900 disables direct PII) */
+    float fok_max_thr;   /* v3.5: Decoupled Type-2 FoK max error-logit threshold (<=-900 disables) */
     char mode_name[16];
     const uint16_t *emb;
     size_t emb_bytes;
@@ -428,16 +429,23 @@ int ane_init(const char *model_dir, const char *mode, float custom_thresh,
     AG.thresh_logit = thr;
 
     float dmrg = 999.0f;
-    if (AG.n_out == ANE_NC) {
+    float fok_thr = -999.0f;
+    if (AG.n_out >= ANE_NC) {
         if (custom_direct_margin > -900.0f) {
             dmrg = custom_direct_margin;
+            fok_thr = -999.0f; /* explicit --direct-margin or --no-direct-pii overrides FoK */
         } else {
             const char *mkey = (mode && *mode) ? mode : "strict";
             if (!parse_json_sub_float(jbuf, "thresholds_direct_margin", mkey, &dmrg))
                 parse_json_sub_float(jbuf, "thresholds_direct_margin", "strict", &dmrg);
+            if (AG.n_out == 34) {
+                if (!parse_json_sub_float(jbuf, "thresholds_fok_max", mkey, &fok_thr))
+                    parse_json_sub_float(jbuf, "thresholds_fok_max", "strict", &fok_thr);
+            }
         }
     }
     AG.direct_margin = dmrg;
+    AG.fok_max_thr = fok_thr;
 
     size_t want_emb = (size_t)ANE_VOCAB * (size_t)AG.c_dim * 2;
     void *m_emb = mmap_exact(epath, want_emb);
@@ -780,7 +788,9 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
     SEL evalSel = sel_registerName("doEvaluateDirectWithModel:options:request:qos:error:");
     const float thr = AG.thresh_logit;
     const float dmrg = AG.direct_margin;
-    const int is_v3 = (AG.n_out == ANE_NC);
+    const float fok_thr = AG.fok_max_thr;
+    const int is_v3 = (AG.n_out >= ANE_NC);
+    const int has_fok = (AG.n_out == 34 && fok_thr > -900.0f);
     const size_t out_ps = sl->l_out.plane_stride / 2;
     int all_ok = 1;
 
@@ -829,11 +839,14 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
                     if (doc_max && mx > doc_max[d]) doc_max[d] = mx;
                     if (mx >= thr && doc_has_defer) doc_has_defer[d] = 1;
                 } else {
-                    /* v3 33-class BIOES Conformal Cascade path (exact log(32) upper-bound bypasses expf on clean tokens!) */
+                    /* v3/v3.5 33-class BIOES Conformal Cascade (+ optional 34th Decoupled Type-2 FoK channel) */
                     float seg_max_any = -1e9f;
                     float seg_min_mrg = 1e9f;
+                    float seg_fok_max = -1e9f;
                     float tok_any[ANE_W];
                     float tok_mrg[ANE_W];
+                    float tok_fok[ANE_W];
+                    int skip = (sg->doc_off == 0) ? 0 : (L / 4 < 16 ? L / 4 : 16);
                     for (int k = 0; k < L; k++) {
                         int t = sg->st + k;
                         float lg0 = f16_to_f32(ch_base[t]);
@@ -863,15 +876,21 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
                         tok_mrg[k] = mrg;
                         if (la > seg_max_any) seg_max_any = la;
                         if (mrg < seg_min_mrg) seg_min_mrg = mrg;
+                        if (has_fok) {
+                            float fk = f16_to_f32(ch_base[(size_t)33 * out_ps + t]);
+                            tok_fok[k] = fk;
+                            if (fk > seg_fok_max) seg_fok_max = fk;
+                        }
                     }
                     if (doc_max && seg_max_any > doc_max[d]) doc_max[d] = seg_max_any;
                     if (seg_max_any < thr) continue; /* Confident clean segment! */
 
-                    if (seg_min_mrg >= dmrg && docs[d].lp_out != NULL) {
+                    int accept_direct = (docs[d].lp_out != NULL) &&
+                        (has_fok ? (seg_fok_max <= fok_thr) : (seg_min_mrg >= dmrg));
+                    if (accept_direct) {
                         /* Confident Direct ANE 33-Class PII Fast-Exit! Write exact log_softmax to doc lp. */
                         ane_ensure_doc_lp(docs[d].lp_out, docs[d].n);
                         float *dlp = *docs[d].lp_out;
-                        int skip = (sg->doc_off == 0) ? 0 : (L / 4 < 16 ? L / 4 : 16);
                         for (int k = skip; k < L; k++) {
                             size_t pos_d = sg->doc_off + (size_t)k;
                             if (pos_d >= docs[d].n) break;
@@ -896,7 +915,8 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
                         if (tok_flags) {
                             uint8_t *tf = tok_flags + doc_tok_off[d] + sg->doc_off;
                             for (int k = 0; k < L; k++) {
-                                if (tok_any[k] >= thr || tok_mrg[k] < dmrg) tf[k] = 1;
+                                if (tok_any[k] >= thr || (has_fok ? (tok_fok[k] > fok_thr) : (tok_mrg[k] < dmrg)))
+                                    tf[k] = 1;
                             }
                         }
                     }
@@ -1055,7 +1075,13 @@ void ane_print_stats(void) {
     double dir_doc  = 100.0 * (double)AG.direct_docs / nd;
     double ane_tok  = 100.0 * (double)(AG.total_tok - AG.deferred_tok) / (double)AG.total_tok;
     double tps = AG.total_ms > 0 ? AG.total_tok * 1e3 / AG.total_ms : 0.0;
-    if (AG.n_out == ANE_NC) {
+    if (AG.n_out == 34 && AG.fok_max_thr > -900.0f) {
+        fprintf(stderr, "ane v%d engram-34+fok c=%d (%s, thr=%+.3f, fok<=%+.2f): %zu/%zu clean (%.1f%%) + %zu direct-PII (%.1f%%), %.1f%% tok on ANE | "
+                "ane %.1fms (prep %.1fms + pred %.1fms, %.0f tok/s) | load %.1fms\n",
+                AG.version, AG.c_dim, AG.mode_name, AG.thresh_logit, AG.fok_max_thr,
+                AG.clean_docs, AG.total_docs, skip_doc, AG.direct_docs, dir_doc, ane_tok,
+                AG.total_ms, AG.prep_ms, AG.pred_ms, tps, AG.load_ms);
+    } else if (AG.n_out >= ANE_NC) {
         fprintf(stderr, "ane v%d engram-33 c=%d (%s, thr=%+.3f, mrg>=%.2f): %zu/%zu clean (%.1f%%) + %zu direct-PII (%.1f%%), %.1f%% tok on ANE | "
                 "ane %.1fms (prep %.1fms + pred %.1fms, %.0f tok/s) | load %.1fms\n",
                 AG.version, AG.c_dim, AG.mode_name, AG.thresh_logit, AG.direct_margin,
