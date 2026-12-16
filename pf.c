@@ -3880,6 +3880,7 @@ int main(int argc, char **argv) {
             viterbi_init();
             engine_init(n_ctx, batch_tok < n_ctx ? n_ctx : batch_tok, n_ctx);
             if (!g_metal) {
+                if (q8 < 0 && !exact && !calib && sme2_usable()) g_q8 = 1;
                 weights_prepare(model_dir, exact, 1);
                 engine_init(n_ctx, batch_tok < n_ctx ? n_ctx : batch_tok, n_ctx);
             }
@@ -4000,6 +4001,7 @@ int main(int argc, char **argv) {
                         viterbi_init();
                         engine_init(n_ctx, eff_cap, eff_rope);
                         if (!g_metal) {
+                            if (q8 < 0 && !exact && !calib && sme2_usable()) g_q8 = 1;
                             weights_prepare(model_dir, exact, 0);
                             engine_init(n_ctx, eff_cap, eff_rope);
                         } else if (sme2_usable() && !exact && !calib && want_hetero != 0) {
@@ -4140,6 +4142,7 @@ int main(int argc, char **argv) {
             engine_init(n_ctx, eff_cap, eff_rope);
             if (!g_metal) {
                 /* Metal unavailable (e.g. sandbox/older GPU): fall back cleanly to CPU/SME2 */
+                if (q8 < 0 && !exact && !calib && sme2_usable()) g_q8 = 1;
                 weights_prepare(model_dir, exact, eager);
                 engine_init(n_ctx, eff_cap, eff_rope);
             } else if (sme2_usable() && !exact && !calib &&

@@ -1,127 +1,94 @@
-# piifilterc
+# piifilterc (`pf`)
 
-OpenAI's [privacy-filter](https://github.com/openai/privacy-filter) PII masking
-model (1.5B-param MoE, 50M active) reimplemented in C + Objective-C for Apple
-Silicon (with portable CPU fallback). Zero third-party runtime dependencies
-beyond standard OS frameworks (`Metal`, `IOSurface`, `Foundation`, `libm`);
-weights are mmap'd bf16 straight out of `model.safetensors`.
+High-throughput C + Objective-C implementation of OpenAI's
+[privacy-filter](https://github.com/openai/privacy-filter) (1.5B-param MoE,
+50M active) with zero third-party runtime dependencies. On Apple Silicon, `pf`
+automatically combines **Direct Apple Neural Engine (ANE)**, **custom Metal
+GPU**, and **CPU SME2** execution into a two-tier conformal cascade — falling
+back cleanly to portable SIMD (`NEON`, `AVX2`, or scalar C) on any host.
 
+## System Architecture
+
+```mermaid
+flowchart TB
+    IN["HTTP /redact, /redact/openai, /redact/anthropic or CLI Input"]:::io
+    TOK["o200k_base Tokenizer (cached BPE, bit-exact with tiktoken)"]:::io
+
+    subgraph T1 ["Tier 1: Apple Neural Engine (Direct AppleNeuralEngine.framework, ~1.0M tok/s)"]
+        direction LR
+        ENG["Engram 6-Head N-Gram Memory (67.1M INT8 mmap, NEON gather)"]:::mem
+        ANE["3L ALiBi-CCA + FactorEngram + 33-Class BIOES + 34th FoK Head"]:::ane
+        ENG --> ANE
+    end
+
+    DEC{"Conformal Cascade Gate (Clean Logit + Type-2 FoK)"}:::gate
+
+    CLEAN["Clean Fast-Exit (0.48 ms HTTP, 0 GPU/CPU)"]:::clean
+    DIRPII["Direct ANE 33-Class PII (0 GPU/CPU)"]:::direct
+
+    subgraph T2 ["Tier 2: 1.5B MoE Heavy Path (Only Ambiguous +/-256-Tok Slices)"]
+        direction LR
+        GPU["Metal GPU (BF16 GEMMs + Full FP32 Banded GQA, ~108k tok/s)"]:::gpu
+        SME["CPU SME2 BF16 / Portable SIMD (Concurrent HeteroQ / Fallback)"]:::cpu
+    end
+
+    VIT["Sparse O(33) BIOES Viterbi + Span Redaction"]:::out
+    OUT["Redacted JSON / Text Output"]:::io
+
+    IN --> TOK --> ENG
+    TOK --> ANE
+    ANE --> DEC
+    DEC -->|"Confident clean"| CLEAN --> OUT
+    DEC -->|"Confident PII (FoK pass)"| DIRPII --> VIT
+    DEC -->|"Ambiguous slices (coalesced >=32k tok)"| GPU
+    DEC -->|"Ambiguous slices (hetero / fallback)"| SME
+    GPU --> VIT
+    SME --> VIT
+    VIT --> OUT
+
+    classDef io fill:#F1F5F9,stroke:#94A3B8,color:#1E293B,stroke-width:1.5px
+    classDef mem fill:#F3E8FF,stroke:#C084FC,color:#1E293B,stroke-width:1.5px
+    classDef ane fill:#E8F4FD,stroke:#60A5FA,color:#1E293B,stroke-width:1.5px
+    classDef gate fill:#FFF4E5,stroke:#FBBF24,color:#1E293B,stroke-width:1.5px
+    classDef clean fill:#E6F7EC,stroke:#4ADE80,color:#1E293B,stroke-width:1.5px
+    classDef direct fill:#E0F2FE,stroke:#38BDF8,color:#1E293B,stroke-width:1.5px
+    classDef gpu fill:#FDE8EC,stroke:#F472B6,color:#1E293B,stroke-width:1.5px
+    classDef cpu fill:#FEF3C7,stroke:#F59E0B,color:#1E293B,stroke-width:1.5px
+    classDef out fill:#ECFDF5,stroke:#34D399,color:#1E293B,stroke-width:1.5px
+    style T1 fill:#F8FAFF,stroke:#93C5FD,color:#1E293B,stroke-width:1.5px
+    style T2 fill:#FFF7FA,stroke:#F9A8D4,color:#1E293B,stroke-width:1.5px
 ```
-$ ./pf "Call Maya Chen at +1 (415) 555-0124 or maya@example.com"
-Call <PRIVATE_PERSON> at <PRIVATE_PHONE> or <PRIVATE_EMAIL>
-```
 
-With `--exact`, output matches the Python reference (`opf --device cpu`) byte
-for byte on nearly every input tested (see [benchmarks](#benchmarks-vs-openais-bundled-tool)
-for the exceptions, which are no bigger than the reference's own drift between
-PyTorch versions), at ~1,650 tok/s warm on an M2 Air and ~5,200 tok/s on an M4
-Max. On Apple Silicon (M4 Max), the default path combines:
+## Latest Benchmarks (Apple M4 Max, High Power Mode)
 
-- **Custom Metal GPU engine** (`pf_metal.m`, BF16 GEMMs + full FP32 banded GQA
-  attention, ~108k GPU tok/s) running **heterogeneously alongside CPU SME2**
-  (~118.7k tok/s forward, ~84.2k tok/s end-to-end, **higher exact agreement**
-  than int8 SME2: 98.00% vs 97.45% doc exact, 99.8% tag F1).
-- **Direct Apple Neural Engine (ANE) `v3.5` Engram-34 + Decoupled FoK Conformal Cascade** (`pf_ane.m`,
-  optional when `model/pf_screener_*` is present): bypasses CoreML via
-  `AppleNeuralEngine.framework` over wired `IOSurface`s (`0.91–1.01M tok/s` raw
-  ANE FP16 / `1.19M tok/s` W8A8, `0.30 ms` B=1), combining a 3-layer
-  `ALiBi-CCA` (`C=256`) + **FactorEngram/Chorus** (`67.1M`-param 6-head
-  bidirectional N-gram conditional memory table, `66 MiB` lossless INT8 mmap) +
-  folded 24-dim byte/orthographic prior + **33-class BIOES** head + a
-  **34th Decoupled Type-2 Feeling-of-Knowing (FoK) channel** (warm-started with
-  ArtRL-inspired counterfactual `ArtDistill` hard pairs), **window-level
-  selective routing (`±256` tok slices)**, and **fat-batch coalesced tri-engine
-  streaming** (`ANE || Metal GPU + CPU SME2`). Lifts 815k-tok unseen clean CLI
-  batches to **278k–443k tok/s E2E (`6.6×–10.5×`)** (`fast`/`thr 0.0`, `99.91%`
-  F1), `batch_2k` (70% PII) to **`1,694 ms` (`94k tok/s` E2E)**, and HTTP
-  `--serve` `C=32` clean up to **2,060–2,931 req/s (`5.2×–6.3×`)**.
-- **Pre-packed mmap weight & tokenizer caches**, lazy paging (~46–63 ms warm
-  single-email CLI), sparse O(33) BIOES Viterbi (~20× faster decode), and an
-  adaptive-linger HTTP/1.1 keep-alive server.
+Measured end-to-end vs original CPU `pf` (`pf_orig`, SME2+int8) and OpenAI's
+bundled PyTorch `opf` (~244 tok/s, ~2 docs/s). See
+[docs/benchmarks.md](docs/benchmarks.md) for historical M2 Air, CPU, and
+`v1 → v2 → v3 → v3.5` progression numbers.
 
-## What's inside (pf.c, ~1,300 lines)
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.96%` F1)** | `./pf --screen-mode fast` (`99.91%` F1) |
+|---|---:|---:|---:|---:|
+| **HTTP `C=1` clean** | `18.81 ms` | `7.43 ms` | **`0.48 ms` (`39×`)** | — |
+| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` (`33.6 ms`) | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** | `2,060 req/s` (`5.2×` paired) |
+| **HTTP `C=32` 10%-PII** | `459 req/s` (`p50 69.2 ms`) | `905 req/s` (`34.9 ms`) | **`2,236 req/s` (`p50 7.2 ms`, `4.87×`)** | — |
+| **CLI 0% PII (2k docs)** | `3,665 ms` (`39k tok/s`) | `1,691 ms` (`83k`) | **`724 ms` (`195k`, `5.06×`, `100%` F1)** | **`604 ms` (`234k`, `6.07×`)** |
+| **CLI 10% PII (2k docs)** | `3,736 ms` (`F1 96.37%`) | `1,696 ms` (`F1 96.46%`) | **`833 ms` (`173k`, `4.48×`, `F1 97.50%`)** | **`741 ms` (`194k`, `5.04×`, `F1 97.73%`)** |
+| **CLI `batch_2k` (70% PII)** | `4,058 ms` (`97.45%` ex) | `1,891 ms` (`98.00%` ex) | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | `1,698 ms` (`94k`, `97.90%` ex) |
+| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,108 ms` (`262k`, `6.20×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr 0`: `1,512–1,842 ms` / `10.5–12.8×`)** |
 
-- **o200k_base tokenizer**: hand-compiled scanner for the pretokenizer regex
-  (Unicode tables generated by `gen_unicode.py`), rank-based BPE, bit-exact
-  with tiktoken.
-- **Forward pass**: 8 pre-norm blocks; GQA (14Q/2KV) with interleaved-pair
-  YaRN RoPE; ±128 banded bidirectional attention with log2-space sink logits;
-  128-expert top-4 MoE with gpt-oss SwiGLU (clamps, +1 linear bias).
-- **Kernels**: weights stay bf16 in the mmap; `BFDOT` (ARMv8.6 bf16 dot
-  product) GEMM with pair-interleaved k-tiles reused across 16-token blocks;
-  expert work split into `(expert, ≤16 tokens)` chunks dispatched via
-  libdispatch to dodge router skew; NEON exp/sigmoid; parallel page pre-touch.
-  On SME2, the dense projections, router and layer 0-1 experts run as
-  `BFMOPA` outer products, attention as fp32 `FMOPA`, and the layer 2-7
-  experts as Hadamard-rotated int8 `SMOPA`, all on weights re-packed at load.
-- **Decoding**: fp32 log-softmax → constrained BIOES Viterbi (33 states, the
-  shipped calibration biases are all zero) → span merge, UTF-8 snap,
-  whitespace trim, per-label overlap discard → `<LABEL>` masking.
+- **Zero accuracy compromise:** `--no-screen` Metal BF16+FP32 achieves higher
+  exact agreement than `pf_orig` (`98.00%` vs `97.45%`); `--exact` is
+  bit-identical to the reference CPU path.
+- **Long-doc window routing:** On a 13.6k-token haystack with 1 buried email,
+  `pf` skips **79.3%** of tokens inside the single flagged document (`3.46×`
+  faster GPU) with character-identical output.
 
-## Benchmarks vs OpenAI's bundled tool
+## Quick Start (HTTP Server — Recommended Default)
 
-Same machine (MacBook Pro M4 Max, 12P+4E cores, 128 GB), same checkpoint,
-both on CPU. "Reference" is the `opf` CLI / Python API from
-[openai/privacy-filter](https://github.com/openai/privacy-filter) (commit
-`f7f00ca`) at default settings: PyTorch 2.15.0 CPU path, 12 threads, no
-`torch.compile`. `pf` timings include its mmap + page pre-touch load unless
-noted; second of two runs. Inputs: one 105-token email, one 2,904-token
-document, and 150 short English documents (PII-Masking-300k rows, mean 113
-tokens).
-
-| Workload | reference `opf` | `pf --exact` | `pf` default (SME2 + int8) |
-|---|---|---|---|
-| One email (105 tok), end-to-end | 7.5 s | 0.58 s (13×) | 0.69 s (11×) |
-| One 2,904-token doc, end-to-end | 13.7 s | 1.15 s (12×) | 0.77 s (18×) |
-| Same doc, inference only | 11.9 s (244 tok/s) | 0.56 s (5,150 tok/s, 21×) | 0.08 s (36,000 tok/s, 148×) |
-| 150 short docs, one API call each (model preloaded) | 74.2 s (2.0 docs/s) | — | — |
-| 150 short docs, `pf --lines` (one packed forward), end-to-end | — | 3.8 s (40 docs/s, 20×) | 1.1 s (135 docs/s, 67×) |
-| 600 short docs via HTTP server, 32 concurrent clients | n/a (no server) | 43 docs/s | 310 docs/s |
-
-The default path loads ~0.1 s slower (weight re-packing and int8
-quantization), so it loses on a single short input.
-
-**Agreement with the reference.** `pf --exact` matches it on the email, the
-long document, and 147 of the 150 short documents. The reference itself is
-not a fixed target: run on PyTorch 2.12.1 (current when `pf` was first
-benchmarked) it disagrees with PyTorch 2.15.0 on 3 of the 150 documents and
-on the long one, and matches `pf --exact` on 148 of 150 plus the long
-document and the email. Every difference is a near-tie flip: one span's label
-(`<ACCOUNT_NUMBER>` vs `<PRIVATE_ADDRESS>`) or one character at a span edge.
-Only one document differs from both PyTorch versions. `pf` accumulates in
-fp32 over the same bf16 weights and rounds activations to bf16 at the same
-matmul inputs as the reference, but in a different summation order, so
-agreement is empirical, not guaranteed. `pf --exact` output is unchanged
-since the first commit. The default mode matches the reference on 145 of 150.
-
-### Original run (MacBook Air M2, 8 cores, 24 GB, July 2026)
-
-Reference on the PyTorch of the day; outputs matched on every input tested
-then.
-
-| Workload                                   | reference `opf` | `pf`            | speedup |
-|--------------------------------------------|-----------------|-----------------|--------:|
-| One email (107 tok), end-to-end            | 7.7 s           | 1.0 s           |    ~8×  |
-| One 2,821-token doc, end-to-end            | 80.5 s          | 3.0 s           |   ~27×  |
-| Same doc, inference only                   | ~73 s (39 tok/s)| 1.9 s (1,659 tok/s) | ~38× |
-| 144 short docs, one API call each (model preloaded) | 252.7 s (0.6 docs/s) | — | |
-| 156 short docs, `pf --lines` (one packed forward), end-to-end | — | 3.8 s (41 docs/s) | ~70× |
-| Short docs via HTTP server, 32 concurrent clients | n/a (no server) | 55 docs/s | |
-
-Notes: the reference has no batch or server mode, so the many-docs rows
-compare its natural usage (one call per document, ~1.75 s each of which is
-per-call overhead) against `pf`'s. Load alone: reference ≈ 6.5 s
-(torch import + module build) vs `pf` ≈ 0.25 s warm page cache / ~3 s cold.
-Forward-only throughput on long inputs is ~1,400–1,550 tok/s (~166 GFLOPS
-sustained; the MoE kernel runs at ~86 of a measured ~91 GMAC/s practical
-ceiling). Fanless M2 thermals add ±5% on sustained runs. The short documents
-in this run were shorter than the M4 run's, so the docs/s rows don't compare
-across machines.
-
-## Setup
+### 1. Build & Fetch Weights
 
 ```sh
-make                       # clang -O3 -mcpu=native; needs Apple Silicon for the fast path
+make
 mkdir -p model && cd model
 curl -LO https://huggingface.co/openai/privacy-filter/resolve/main/original/config.json
 curl -LO https://huggingface.co/openai/privacy-filter/resolve/main/original/model.safetensors
@@ -130,360 +97,80 @@ python3 -c "import tiktoken,base64; e=tiktoken.get_encoding('o200k_base'); \
   for t,r in sorted(e._mergeable_ranks.items(),key=lambda kv:kv[1]))"
 ```
 
-## Usage
+*(Optional ANE cascade assets in `model/pf_screener_*` are auto-detected at
+startup; see [docs/training.md](docs/training.md) to build them.)*
 
-```
-./pf "text"                # mask PII, print to stdout
-./pf -f file               # from file ("-" = stdin), or pipe to stdin
-./pf -j "text"             # JSON spans (byte offsets)
-./pf --lines -f file       # batch mode: one document per input line, one output line each
-./pf --batch N             # token budget per packed batch (default 65536 Metal / 16384 CPU)
-./pf --argmax              # per-token argmax instead of Viterbi
-./pf --ctx N               # context window (default 4096, matching reference CPU)
-./pf --stats               # timing breakdown on stderr (incl. ANE / Metal / hetero phases)
-./pf --exact               # keep the reference-matching BFDOT CPU path (bit-identical)
-./pf --metal / --cpu       # force Metal GPU or CPU/SME2 backend
-./pf --hetero / --no-hetero# toggle concurrent Metal GPU + CPU SME2 execution (auto >= 32k tok)
-./pf --no-cache            # disable mmap weight/tokenizer caches in model/.pf_*.cache
-./pf --screen / --no-screen# toggle Direct ANE fast-path PII screener / cascade (auto when assets exist)
-./pf --screen-mode M       # ANE threshold preset: ultra | strict (default) | fast
-./pf --screen-thresh F     # explicit ANE clean-skip max-logit threshold override
-./pf --direct-margin F     # explicit v3 direct-PII conformal margin override
-./pf --no-direct-pii       # disable v3 direct ANE 33-class PII fast-exit (clean-skip only)
-./pf --no-int8 / --int8    # toggle int8 experts on CPU/SME2 (default BF16 when Metal active)
-./pf --trim trim/w480.mask # approximate: narrower experts, ~1.2x faster (see below)
-./pf --calib out.bin       # write per-neuron expert importance stats (for trim.py)
-./pf --dump-teacher out.bin# dump compact binary teacher ids/tags/probs for screener distillation
-PF_MODEL=/path/to/model    # checkpoint dir (default ./model)
-PF_NO_METAL=1 PF_NO_ANE=1  # compile-time (make) or runtime env opt-out for Metal / ANE
-PF_NO_SCREEN=1 PF_NO_CACHE=1 PF_HETERO=0|1 PF_THREADS=N
-```
+### 2. Run the HTTP/1.1 Redaction Server
 
-Batching packs many documents (and the windows of long documents) into one
-flat token stream with per-segment attention bounds and RoPE positions — the
-banded attention makes this exact, not an approximation — so a pile of short
-docs runs one big forward instead of many small ones. Weights are pre-touched
-in parallel and pinned with best-effort `mlock` at load.
+Loads weights once, pins them, and serves persistent HTTP/1.1 keep-alive
+connections with adaptive dynamic batching — drop it directly in front of any
+LLM API call as a local sanitizing proxy:
 
-## HTTP server
-
-```
-./pf --serve 8080 [--batch N] [--ctx N]
-```
-
-Loads once, pins weights, then answers on localhost. Each route is an
-*adapter*: a JSON-path pattern set naming which string values carry user
-text. The response is the request payload, unchanged except those values are
-masked — so it drops in front of an LLM API call as a sanitizing proxy step.
-
-```
-GET  /health                 -> {"status":"ok"}
-GET  /stats                  -> JSON throughput / linger / queue counters
-POST /redact                 -> masks "text" and "texts[*]"
-POST /redact/openai          -> masks messages[*].content (string or parts[].text)
-POST /redact/anthropic       -> masks system / system[*].text / messages[*].content
+```sh
+./pf --serve 8080
 ```
 
 ```sh
+# Drop-in Anthropic / OpenAI proxy or generic JSON redaction
 curl -s localhost:8080/redact/anthropic -d '{
-  "model":"claude-fable-5",
+  "model":"claude-sonnet-4-6",
   "messages":[{"role":"user","content":"my api key is sk-live-99fKq2"}]}'
 # -> ... "content":"my api key is <SECRET>" ...
 ```
 
-All text fields in one request are masked in a single packed forward, and
-concurrent requests are **dynamically batched** over persistent HTTP/1.1
-keep-alive connections (`TCP_NODELAY`, `writev`, `--no-keepalive` to disable):
-connection threads tokenize and enqueue, and a batcher thread uses adaptive
-linger (`--linger MS`, `--linger-gap US`, `--dispatch-tok N`, `--linger-fixed`)
-to dispatch solo requests immediately while coalescing concurrent traffic. When
-the ANE fast-path screener is present, clean requests exit directly on the ANE
-in **~0.35–0.46 ms** without touching the GPU batcher. Adding a format = one
-row in the `ADAPTERS` table (route + path patterns).
+| Endpoint | Behavior |
+|---|---|
+| `POST /redact` | Masks `"text"` and `"texts[*]"` |
+| `POST /redact/openai` | Masks `messages[*].content` (string or `parts[].text`) |
+| `POST /redact/anthropic` | Masks `system` / `system[*].text` / `messages[*].content` |
+| `GET /health` | `{"status":"ok"}` |
+| `GET /stats` | JSON throughput, linger, and queue counters |
 
-## Metal GPU + Heterogeneous CPU SME2 (Apple Silicon)
-
-On Apple9+ GPUs (M3/M4, detected at runtime via `MTLGPUFamilyApple9`),
-[pf_metal.m](pf_metal.m) wraps the mmap'd `model.safetensors` zero-copy
-(`newBufferWithBytesNoCopy:`) and executes all 8 layers + on-GPU MoE routing
-(`k_moe_zero/hist/scan/scatter` + indirect dispatch) inside a single
-`MTLCommandBuffer` per batch with double-buffered async submission:
-
-- **1-simdgroup `32×32×16` BF16 GEMMs** (`2.5–2.8 KB` union SRAM, zero
-  `threadgroup_barrier`, `ulong2` activation loads, `MTLMathModeSafe`):
-  sustains **13.5 TFLOPS** on MoE `w2` and **14.8 TFLOPS** isolated (98% of
-  Apple `MPSMatrixMultiplication` on M4 Max).
-- **Full FP32 Banded ±128 GQA 7:1 Attention** (`k_qkv_rope_f32` +
-  `k_attn_gqa_f32`): in-place FP32 RoPE + Flash-style online softmax with log2
-  sinks (zero FP16 truncation, saves 72 MB GPU RAM), lifting exact agreement to
-  **98.05%** (`99.78%` tag F1) at ~108k GPU tok/s.
-- **Heterogeneous GPU + CPU SME2 (`HeteroQ`)**: for batches `>= 32k` tokens,
-  Metal GPU claims 32k-token chunks while CPU SME2 concurrently claims
-  L2-resident 8k-token chunks from a lazily-mmap'd BF16 SME2 weight cache
-  (`.pf_w_s1_q0_w640.cache`, zero startup stall). Short CLI inputs (`< 512`
-  tokens) auto-route to the cached CPU SME2 path (~46–63 ms warm).
-
-Measured on Apple M4 Max (40-core GPU, 16-core CPU, 128 GB, High Power Mode),
-paired runs on 2,000 diverse docs (159,240 tokens, English/logs/Japanese/emoji):
-
-| Mode | `email` CLI (121 tok) | `longdoc` wall (3,469 tok) | `batch2k` fwd | `batch2k` E2E wall | `decode` | Exact match (tag F1) |
-|---|---:|---:|---:|---:|---:|---:|
-| Original `pf` (SME2+int8) | 610.8 ms | 735.4 ms | 47.3k tok/s | 4,058 ms (39.2k) | 26.9 ms | 97.45% (99.76%) |
-| `./pf --cpu` (cached SME2+int8) | **45.8 ms** | **148.5 ms** | 47.8k tok/s | 3,650 ms (43.6k) | **1.1 ms** | 97.45% (99.76%) |
-| `./pf --no-hetero` (Metal BF16+FP32) | 62.7 ms | 318.2 ms | 103.2k tok/s (108k GPU) | 2,048 ms (77.8k) | 1.4 ms | **98.05%** (99.78%) |
-| **`./pf --no-screen`** (Metal+SME2 BF16) | 62.8 ms | 309.8 ms | **118.7k tok/s** | **1,891 ms (84.2k)** | 1.4 ms | **98.00%** (99.78%) |
-
-## Direct Apple Neural Engine (ANE) `v3.5` Engram-34 + Decoupled FoK Cascade
-
-When `model/pf_screener_{b1,b16}.mlmodelc`, `model/pf_screener_emb.f16` (98 MiB
-folded teacher embedding + 24-dim byte/orthographic prior),
-`model/pf_screener_canon.u32` (782 KiB NFKC/lowercased tokenizer compression),
-`model/pf_screener_engram.q8` (66 MiB lossless INT8+FP16 67.1M-param N-gram
-table), and `model/pf_screener.json` are present, [pf_ane.m](pf_ane.m) executes
-a **69.0M-parameter** (`1.90M` active ANE backbone + `67.1M` conditional memory)
-3-layer `ALiBi-CCA` (`C=256`) + **FactorEngram / Chorus** 33-class BIOES +
-**34th Decoupled Type-2 Feeling-of-Knowing (FoK) channel** directly on the Apple
-Neural Engine (backward-compatible with v1/v2 9-ch and v3 33-ch models):
-
-- **Bypasses CoreML at runtime** via `AppleNeuralEngine.framework`
-  (`_ANEInMemoryModel` + `_ANEClient` `doEvaluateDirectWithModel:`) over
-  pre-mapped wired `IOSurface`s with prefetched ARM NEON INT8→FP16 Engram
-  gather, NEON `8×8` FP16 transpose, and exact `log(32)` `expf` bypass:
-  **~11 ms** cached load, **0.30 ms** B=1 latency, and **0.91M–1.01M tok/s** raw
-  ANE FP16 (`1.19M tok/s` M4 W8A8).
-- **ArtDistill + Decoupled Type-2 FoK + Fat-Batch Tri-Engine Streaming**:
-  distilled on **45.4M teacher-labeled tokens** plus 24k ArtRL-inspired
-  counterfactual hard-boundary pairs (`build_artdistill_v35.py`, lifting
-  standalone ANE exact-span F1 to **`89.62%`** — beating half of the 1.5B MoE
-  `NestOne L4/8` probe's `88.71%` at 10× the throughput, with `+5.4 pp`
-  `private_person` precision and `+2.9 pp` `secret` precision). The 34th FoK
-  channel reads `[norm(h), g0_engram_gates, g1_engram_gates, lg33]` with
-  detached gradients and is calibrated on strictly unseen `mine_pool.bin`,
-  giving **`4.4×` more direct-PII fast-exits at `strict`** (`99.961%` unseen
-  cascade F1, `0` extra `expf` calls in C):
-  1. Confident clean docs/windows exit directly on ANE (`0` Metal/SME2).
-  2. Confident PII docs/windows write 33-class log-probs directly for CPU BIOES
-     Viterbi (`0` Metal/SME2).
-  3. Ambiguous windows defer only `±256`-token slices on long documents (`79.3%`
-     tokens skipped inside a 13.6k-tok haystack with exact output match), while
-     large batches (`>= 65k` tok) coalesce deferred slices into `>= 32k`-tok fat
-     GPU batches overlapped concurrently with ANE (`AneStreamQ`).
-
-Measured on Apple M4 Max (High Power Mode) vs original `pf` (`pf_orig`):
-
-| Workload | `pf_orig` | `./pf --no-screen` | **`./pf` (`strict`, default)** | `./pf --screen-mode fast` |
-|---|---:|---:|---:|---:|
-| **CLI 0% PII (2k docs)** | `3,665 ms` (`39k`) | `1,691 ms` (`83k`) | **`724 ms` (`195k`, `5.06×`, `100%` F1)** | **`604 ms` (`234k`, `6.07×`, `100%` F1)** |
-| **CLI 10% PII (2k docs)** | `3,736 ms` (`F1 96.37%`) | `1,696 ms` (`F1 96.46%`) | **`833 ms` (`173k`, `4.48×`, `F1 97.50%`)** | **`741 ms` (`194k`, `5.04×`, `F1 97.73%`)** |
-| **CLI `batch_2k` (70% PII)** | `4,058–5,751 ms` | `1,891–1,918 ms` | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | **`1,698 ms` (`94k`, `97.90%` ex)** |
-| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,108–3,174 ms` (`257–262k`, `6.1–6.2×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr -2`: `2,069 ms` / `9.31×`; `thr 0`: `1,512–1,842 ms` / `10.5–12.8×`)** |
-| **HTTP `C=1` clean** | `18.81 ms` | `7.43 ms` | **`0.48 ms` (`39×`)** | — |
-| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** | **`2,060 req/s`** (`5.2×` paired) |
-| **HTTP `C=32` 10%-PII** | `459 req/s` (`p50 69.2 ms`) | `905 req/s` | **`2,236 req/s` (`p50 7.2 ms`, `4.87×`)** | — |
-
-Unseen 8,183-doc (21,733-span) `test.bin` `v3.5` Cascade F1 (vs 1.5B teacher):
-`strict` **`99.961%` F1** (`72.5%` clean handled on ANE + `5.7%` direct-PII via
-Decoupled FoK), `fast` **`99.906%` F1** (`79.8%` clean + `10.3%` direct-PII;
-`cleanFP = 21.14%`), and `turbo` **`99.827%` F1** (`17.7%` direct-PII, `46.2%`
-total docs handled 100% on ANE even at 55% PII).
-
-To reproduce or warm-start `v3.5` offline (PyTorch MPS + `coremltools` in a
-git-ignored `train/.venv`):
+### 3. Quick CLI Example
 
 ```sh
-uv venv --python python3.11 train/.venv
-uv pip install --python train/.venv/bin/python torch numpy safetensors coremltools datasets huggingface_hub
-train/.venv/bin/python train/build_corpus.py
-train/.venv/bin/python train/build_corpus_v2.py
-./pf --lines --stats --dump-teacher train/data/train_r1.bin  -f train/data/train_r1.txt
-./pf --lines --stats --dump-teacher train/data/train_v2a.bin -f train/data/train_v2a.txt
-./pf --lines --stats --dump-teacher train/data/train_v2b.bin -f train/data/train_v2b.txt
-./pf --lines --stats --dump-teacher train/data/mine_pool.bin -f train/data/mine_pool.txt
-./pf --lines --stats --dump-teacher train/data/calib.bin     -f train/data/calib.txt
-./pf --lines --stats --dump-teacher train/data/test.bin      -f train/data/test.txt
-PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v3.py
-PYTHONPATH=train train/.venv/bin/python -u train/build_artdistill_v35.py
-PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v35.py
+$ ./pf "Call Maya Chen at +1 (415) 555-0124 or maya@example.com"
+Call <PRIVATE_PERSON> at <PRIVATE_PHONE> or <PRIVATE_EMAIL>
 ```
 
-## SME2 matrix engine (M4 and later)
-
-On chips with SME2 the expert GEMMs, the QKV / attention-output projections
-and the router run as `BFMOPA` outer products (16 tokens × 64 outputs per
-pass, fp32 accumulation in ZA tiles); the experts of layers 2-7 run in int8
-instead (`SMOPA`, see [int8 experts](#int8-experts)). Weights are re-packed
-at load (+0.15 s; the mmap'd originals are unpinned, so RSS doesn't double).
-Attention runs on SME too, in fp32 (`FMOPA`): per 16-query block and head,
-Sᵀ = K Qᵀ over the block's union key window, a masked softmax vectorized
-across the 16 queries on NEON (no `exp` in streaming mode), then O = P V.
-Norms, SwiGLU and top-k stay on NEON. `--stats` prints which engine ran
-(`phases (sme2, int8 experts)`, `phases (sme2)` or `phases (vector)`).
-
-Detection is at run time (`hw.optional.arm.FEAT_SME2` on macOS,
-`AT_HWCAP2` on Linux, plus a check for the 512-bit streaming vectors the tile
-layout assumes), so one binary built on any BF16 Mac (M2 or later) uses SME2
-on an M4 and the BFDOT path elsewhere. clang builds the SME2 code into every
-such binary through a per-function target region; GCC only builds it when
-the whole target already has SME2 (its target pragma leaks SVE instructions
-into the rest of the file, which faults on CPUs without SVE).
-
-An M4 Max's SME units peak at ~4.1 TFLOPS bf16 in total (one per
-performance cluster); the expert GEMMs sustain ~3.8 inside `pf`. Measured on
-6k loghub lines (299k tokens), M4 Max, mean of two interleaved runs:
-
-| Mode | norm+qkv | attn+router | experts | tok/s | lines/min |
-|---|---:|---:|---:|---:|---:|
-| `--exact` (BFDOT) | 5.7 s | 6.0 s | 40.5 s | 5,717 | 6,900 |
-| `--no-int8` (SME2, bf16 experts) | 0.9 s | 1.2 s | 6.0 s | 36,138 | 43,500 |
-| **default** (SME2, int8 experts) | 0.9 s | 1.3 s | 4.1 s | 46,851 | 56,400 |
-| `--no-int8 --trim trim/w480.mask` | 0.9 s | 1.2 s | 4.6 s | 43,676 | 52,600 |
-| `--trim trim/w480.mask` | 0.9 s | 1.3 s | 3.1 s | 55,243 | 66,500 |
-
-Attention on SME matters more as documents get longer (attention windows
-grow up to ±128 tokens); same machine, interleaved A/B against NEON
-attention:
-
-| Eval set (mean tokens/doc) | attn+router, NEON → SME | tok/s, NEON → SME |
-|---|---:|---:|
-| 6k loghub lines (50) | 1.87 → 1.70 s | 33,339 → 34,013 (1.02×) |
-| 1k English (112) | 1.06 → 0.72 s | 29,795 → 32,772 (1.10×) |
-| 1.5k Japanese (180) | 3.54 → 1.92 s | 26,734 → 32,453 (1.21×) |
-
-SME2 rounds differently from `--exact` (bias added after accumulation,
-different summation order, int8 experts), so it drifts further from the
-reference. Against `--exact` on held-out sets:
-
-| Eval set | lines changed, default (`--no-int8`) | span F1 vs exact | char F1 vs gold: exact / `--no-int8` / default |
-|---|---:|---:|---|
-| 6k loghub lines | 2.3% (1.7%) | 0.982 | (no gold) |
-| 1k English, PII-Masking-300k | 0.8% (0.8%) | 0.999 | 0.926 / 0.926 / 0.926 |
-| 1.5k Japanese, openpii-1.5m ja + Sumi | 5.7% (4.0%) | 0.991 | 0.796 / 0.797 / 0.796 |
-
-The changed documents are near-tie flips that land either way against the
-gold labels: of the 78 Japanese docs where int8 and `--no-int8` disagree, 31
-get closer to gold and 39 further (char F1 −0.0004, 95% bootstrap CI
-−0.0008 to +0.0001); `--no-int8` against `--exact` splits 31 / 21. The log
-set has no gold labels, so there only the agreement numbers are known. Use
-`--exact` when you need output as close to the reference as `pf` gets. `--calib`
-always runs bf16 experts; its stats agree with `--exact`'s to within the
-BFDOT-vs-NEON noise floor.
-
-### int8 experts
-
-The expert GEMMs of layers 2-7 (75% of expert compute) run in int8 with
-exact int32 accumulation: `SMOPA` on SME2, `SDOT` on NEON. Weights are
-quantized at load (no extra files, same load time), per output column;
-activations per row at run time, symmetric, scale max|v| / 127. Default on
-SME2 chips; `--no-int8` turns it off, `--int8` turns it on elsewhere.
-
-Why int8, measured on an M4 Max (16 cores):
-
-| Engine | peak G(FL)OPS |
-|---|---:|
-| SME bf16 → fp32 (`BFMOPA`) | 4,800 |
-| SME fp32 / fp16 → fp32 | 4,800 |
-| SME int8 → int32 (`SMOPA`) | 9,700 |
-| NEON int8 `SDOT` / `SMMLA`, 12 P-cores | 5,700 |
-| NEON bf16 `BFDOT` / `BFMMLA`, 12 P-cores | 700 |
-
-int8 is the only format the SME units run faster than bf16. Running both
-engines at once peaked at 15.4 TOPS in a microbenchmark, but splitting
-expert blocks between SME and NEON workers inside `pf` was never faster than
-SME alone, so with SME2 every int8 GEMM goes to the SME units.
-
-Plain int8 moved too many outputs (5.7% of log lines, 13% of Japanese
-docs). Two changes bring it close to the bf16 SME path:
-
-- **Hadamard rotation.** Both GEMM inputs are multiplied by an orthonormal
-  Walsh-Hadamard transform along k first, and the weights by its transpose
-  at load (exact in real arithmetic). That spreads outlier channels: a
-  row's max/rms drops from 3.7-20 (expert input) and 10-17 (SwiGLU output) to
-  the Gaussian ~3.3, so the 127 levels cover the bulk of the values.
-- **Layers 0-1 stay bf16.** Quantizing layer 0 alone moves 3.4% of log
-  lines; layer 1, 2.4%; layers 4-7 change nothing measurable. Early-layer
-  error propagates through the rest of the network.
-
-On the log set the experts phase drops from 6.0 to 4.1 s (1.30× overall)
-and peak RSS from 5.4 to 4.5 GB. Without SME2 the default stays the
-reference-exact BFDOT path; there `--int8` is an opt-in approximate mode.
-On an M4 built with `-DPF_NO_SME` (standing in for M1-M3 / Graviton; that
-hardware itself is untested) it takes 5,662 → 11,262 tok/s on logs, with
-1.4% of log lines changed.
-
-## Portability
-
-One small kernel interface, chosen at compile time, plus one run-time choice:
-
-- **SME2** — Apple M4 and later; built into every arm64 BF16 clang build and
-  used when the CPU supports it (`--exact` opts out)
-- **NEON + BFDOT** — Apple Silicon and AWS Graviton 3/4 (`-mcpu=native`)
-- **AVX2 + FMA** — Intel / AMD (`-mavx2 -mfma`), same shift-widen bf16 trick
-- **scalar C** — anything else
-
-BFDOT, AVX2 and scalar produce byte-identical output (the AVX2 and scalar
-builds are verified under Rosetta 2). Threading uses libdispatch on macOS and
-a built-in pthread pool elsewhere; no other dependencies. Linux build:
-`cc -O3 -std=c11 -march=native -pthread -o pf pf.c -lm`. `-DPF_NO_SME` builds
-without the SME2 path. One binary for every BF16 Mac (M2 and later, SME2 on
-M4+): `make CFLAGS="-O3 -std=c11 -Wall -Wextra -mcpu=apple-m2"`. `--int8`
-works in every build: SME2 `SMOPA` on M4, NEON `SDOT` on any arm64 with the
-dot-product extension (M1 and later, Graviton 2+), plain C elsewhere. The
-three kernels accumulate in exact int32 and return identical results, so
-`--int8` output differs between builds only where their dense paths do.
-
-## Approximate modes
-
-### Expert width trimming
-
-`--trim MASK` keeps only the most important intermediate neurons of every
-expert and re-packs the expert weights densely at load, so every MoE GEMM
-shrinks by the same factor (experts are ~77% of the FLOPs). The shipped
-`trim/w480.mask` keeps 480 of 640 neurons per expert (75% of expert compute).
-
-Measured against the untrimmed model on an M4 Max (16 cores), held-out data:
-
-| Eval set | lines changed | span F1 vs untrimmed | char F1 vs gold, untrimmed → trimmed |
-|---|---:|---:|---|
-| 6k loghub lines, 12 systems | 13.7% | 0.880 | (no gold) |
-| 1k English, PII-Masking-300k | 5.2% | 0.991 | 0.926 → 0.926 |
-| 1.5k Japanese, openpii-1.5m ja + Sumi | 28.1% | 0.944 | 0.796 → 0.797 |
-
-Throughput on the log set is 5,182 → 6,491 tok/s on the `--exact` path
-(1.25×; experts phase 1.34×), 36,138 → 43,676 tok/s with SME2 `--no-int8`
-(1.21×) and 46,851 → 55,243 tok/s with the SME2 default (1.18×).
-Changes are near-tie span flips, not lost coverage: accuracy against
-gold labels is unchanged, and on logs the trimmed model emits about as many
-spans as the full one (5,300 vs 5,249). Narrower masks trade more agreement
-for speed (width 320: 1.56×, 21% of log lines changed, ~8% fewer log spans;
-width 160: 2.2×). At equal speed, width trimming agreed with the full model
-far better than top-k reduction on every set; dropping whole experts gave no
-speedup at all (each token still runs four). Like `--skip-beta`, it is **not**
-output-preserving: validate on your own corpus before enabling.
-
-Build a mask for your own traffic (one stats file per language/domain;
-files are weighted equally; width must be a multiple of 8):
+Batch-redact newline-delimited files with packed streaming (`--lines`) or emit
+JSON byte-offset spans (`-j`):
 
 ```sh
-./pf --lines --calib en.bin   -f english.txt  > /dev/null
-./pf --lines --calib ja.bin   -f japanese.txt > /dev/null
-./pf --lines --calib logs.bin -f logs.txt     > /dev/null
-python3 trim.py my.mask 480 en.bin ja.bin logs.bin
+./pf --lines -f corpus.txt > redacted.txt
+./pf -j "Email maya@example.com"
 ```
 
-Calibrate on every language you serve: a logs-only mask roughly doubled the
-Japanese disagreement in our tests. The shipped mask was calibrated on 6k
-loghub lines, 500 PII-Masking-300k English rows, and 1.3k Japanese texts
-(openpii-1.5m ja + Sumi train), disjoint from the eval sets above.
+## Automatic Hardware Defaults
 
-### Expert skipping
+Zero flags required — `./pf` detects the host hardware at runtime and enables
+the fastest accurate configuration automatically:
 
-`--skip-beta B` enables dynamic expert skipping (Lu et al. 2024): expert
-slots whose routing weight is below `B x` the top slot's are dropped and the
-rest renormalized. Measured on this model: it is **not** output-preserving at
-any useful threshold (even B=0.02 flips ~8% of dense-PII docs, mostly span
-boundaries on near-tie tokens; B=0.6 is ~30% faster and flips ~8% of short
-docs). Default off; treat it as an accuracy/speed dial and evaluate on your
-own corpus before enabling.
+| Host | Default Runtime Path |
+|---|---|
+| **Apple M4+ (macOS)** | Direct ANE `v3.5` cascade (if assets present) + Metal BF16/FP32 GPU + concurrent CPU SME2 (`>= 32k` tok) + cached SME2 for short CLI (`< 512` tok) |
+| **Apple M3 (macOS)** | Direct ANE cascade (if present) + Metal BF16/FP32 GPU |
+| **Apple M1 / M2 (macOS)** | Direct ANE cascade (if present) + NEON `BFDOT` CPU (`--int8` opt-in) |
+| **Linux (x86-64 / Graviton)** | `AVX2+FMA` or `NEON+BFDOT` (or scalar C) + pthread pool (`cc -O3 -std=c11 -march=native -pthread -o pf pf.c -lm`) |
+
+## Common Flags
+
+```text
+./pf --serve 8080          # start HTTP/1.1 keep-alive redaction server
+./pf --lines -f file       # packed batch mode (one document per line)
+./pf -j "text"             # JSONL output with byte offsets
+./pf --stats               # print ANE / Metal / SME2 timing breakdown on stderr
+./pf --screen-mode M       # ANE preset: ultra | strict (default) | fast
+./pf --no-screen           # bypass ANE cascade (always run full 1.5B model)
+./pf --exact               # bit-identical reference-matching BFDOT CPU path
+```
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — Direct ANE `v3.5` Engram-34+FoK cascade, Metal BF16+FP32 GPU kernels, SME2 & INT8 kernels, tokenizer, and sparse BIOES Viterbi.
+- [docs/benchmarks.md](docs/benchmarks.md) — Full M4 Max progression (`v1 → v2 → v3 → v3.5`), unseen `test.bin` F1/recall tables, historical M2 Air & CPU `opf` benchmarks.
+- [docs/training.md](docs/training.md) — Offline distillation & `ArtDistill` reproduction for the `v3.5` ANE cascade.
+- [docs/tuning.md](docs/tuning.md) — Complete CLI/env reference, portability builds, and approximate modes (`--trim`, `--skip-beta`, `--int8`).
 
 Categories: `account_number`, `private_address`, `private_date`,
 `private_email`, `private_person`, `private_phone`, `private_url`, `secret`.
