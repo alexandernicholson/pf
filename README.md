@@ -23,7 +23,7 @@ flowchart TB
 
     DEC{"Conformal Cascade Gate (Clean Logit + Type-2 FoK)"}:::gate
 
-    CLEAN["Clean Fast-Exit (0.48 ms HTTP, 0 GPU/CPU)"]:::clean
+    CLEAN["Clean Fast-Exit (0.53 ms HTTP, 0 GPU/CPU)"]:::clean
     DIRPII["Direct ANE 33-Class PII (0 GPU/CPU)"]:::direct
 
     subgraph T2 ["Tier 2: 1.5B MoE Heavy Path (Only Ambiguous +/-256-Tok Slices)"]
@@ -68,13 +68,14 @@ bundled PyTorch `opf` (~244 tok/s, ~2 docs/s). See
 
 | Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.96%` F1)** | `./pf --screen-mode fast` (`99.91%` F1) |
 |---|---:|---:|---:|---:|
-| **HTTP `C=1` clean** | `18.81 ms` | `7.43 ms` | **`0.48 ms` (`39×`)** | — |
-| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` (`33.6 ms`) | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** | `2,060 req/s` (`5.2×` paired) |
-| **HTTP `C=32` 10%-PII** | `459 req/s` (`p50 69.2 ms`) | `905 req/s` (`34.9 ms`) | **`2,236 req/s` (`p50 7.2 ms`, `4.87×`)** | — |
-| **CLI 0% PII (2k docs)** | `3,665 ms` (`39k tok/s`) | `1,691 ms` (`83k`) | **`724 ms` (`195k`, `5.06×`, `100%` F1)** | **`604 ms` (`234k`, `6.07×`)** |
-| **CLI 10% PII (2k docs)** | `3,736 ms` (`F1 96.37%`) | `1,696 ms` (`F1 96.46%`) | **`833 ms` (`173k`, `4.48×`, `F1 97.50%`)** | **`741 ms` (`194k`, `5.04×`, `F1 97.73%`)** |
-| **CLI `batch_2k` (70% PII)** | `4,058 ms` (`97.45%` ex) | `1,891 ms` (`98.00%` ex) | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | `1,698 ms` (`94k`, `97.90%` ex) |
-| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,108 ms` (`262k`, `6.20×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr 0`: `1,512–1,842 ms` / `10.5–12.8×`)** |
+| **HTTP `C=1` clean** | `17.68 ms` | `7.49 ms` | **`0.53 ms` (`33×`)** | **`0.54 ms` (`33×`)** |
+| **HTTP `C=32` clean** | `465 req/s` (`p50 67.7 ms`) | `936 req/s` (`33.9 ms`) | **`2,369 req/s` (`p50 5.8 ms`, `5.09×`)** | **`2,600 req/s` (`p50 7.3 ms`, `5.59×`)** |
+| **HTTP `C=32` 10%-PII** | `478 req/s` (`p50 65.7 ms`) | `925 req/s` (`34.3 ms`) | **`2,035 req/s` (`p50 5.6 ms`, `4.26×`)** | **`2,206 req/s` (`p50 6.9 ms`, `4.62×`)** |
+| **CLI 0% PII (2k docs)** | `3,648 ms` (`39k tok/s`) | `1,699 ms` (`83k`) | **`953 ms` (`148k`, `3.83×`, `100%` F1)** | **`777 ms` (`182k`, `4.69×`, `100%` F1)** |
+| **CLI 10% PII (2k docs)** | `3,716 ms` (`F1 96.37%`) | `1,756 ms` (`F1 96.50%`) | **`1,083 ms` (`133k`, `3.43×`, `F1 96.68%`)** | **`904 ms` (`159k`, `4.11×`, `F1 97.23%`)** |
+| **CLI 50% PII (2k docs)** | `4,122 ms` (`FN=13`) | `1,922 ms` (`FN=12`) | **`1,540 ms` (`101k`, `2.68×`, `FN=11`)** | **`1,484 ms` (`105k`, `2.78×`, `FN=11`)** |
+| **CLI `batch_2k` (70% PII)** | `4,058 ms` (`97.45%` ex) | `1,891 ms` (`98.00%` ex) | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | **`1,698 ms` (`94k`, `97.90%` ex)** |
+| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,174 ms` (`257k`, `6.07×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr 0`: `1,842 ms` / `10.46×`)** |
 
 - **Zero accuracy compromise:** `--no-screen` Metal BF16+FP32 achieves higher
   exact agreement than `pf_orig` (`98.00%` vs `97.45%`); `--exact` is

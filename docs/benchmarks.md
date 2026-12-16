@@ -8,16 +8,16 @@ SME2+int8 CPU implementation prior to Metal, caching, and ANE work.
 
 ### Multi-Density CLI & Live HTTP `--serve`
 
-| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2 BF16) | `v1` ANE (`2L C=192`) | `v2` ANE (`3L C=256`) | **`v3 / v3.5` ANE (`Engram-34+FoK`)** |
-|---|---:|---:|---:|---:|---:|
-| **HTTP `C=1` clean** | `18.81 ms` | `7.43 ms` | `0.35–0.46 ms` | `0.37 ms` | **`0.48 ms` (`39×` vs `pf_orig`)** |
-| **HTTP `C=32` clean** | `462 req/s` (`p50 68.9 ms`) | `948 req/s` (`33.6 ms`) | `1,643–1,768 req/s` | `2,127 req/s` (`3.8 ms`) | **`2,931 req/s` (`p50 7.2 ms`, `6.34×`)** |
-| **HTTP `C=32` 10%-PII** | `459 req/s` (`p50 69.2 ms`) | `905 req/s` (`34.9 ms`) | `1,325–1,367 req/s` | `1,756 req/s` (`4.6 ms`) | **`2,236 req/s` (`p50 7.2 ms`, `4.87×`)** |
-| **CLI 0% PII (2k docs)** | `3,665 ms` (`39k`) | `1,691 ms` (`83k`) | — | `947 ms` (`3.82×`) | **`724 ms` strict (`5.06×`) / `604 ms` fast (`6.07×`)** |
-| **CLI 10% PII (2k docs)** | `3,736 ms` (`F1 96.37%`) | `1,696 ms` (`F1 96.46%`) | — | `995 ms` (`3.74×`) | **`833 ms` strict (`4.48×`, `F1 97.50%`) / `741 ms` fast (`5.04×`, `F1 97.73%`)** |
-| **CLI 50% PII (2k docs)** | `4,029 ms` (`FN=13`) | `1,948 ms` (`FN=12`) | — | `1,419 ms` (`2.84×`, `FN=11`) | **`1,418 ms` strict (`2.84×`, `FN=11`) / `1,395 ms` fast (`2.89×`)** |
-| **CLI `batch_2k` (70% PII)** | `4,058–5,751 ms` (`97.45%` ex) | `1,891–1,918 ms` (`98.00%` ex) | — | — | **`1,694 ms` (`94k tok/s` E2E, `97.85%` ex, `99.76%` F1)** |
-| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | `6,201 ms` (`3.11×`) | `5,680 ms` (`3.39×`) | **`3,108 ms` strict (`6.20×`) / `2,930 ms` fast (`6.57×`) / `1,512–1,842 ms` thr 0 (`10.5–12.8×`, `443–539k tok/s`)** |
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2 BF16) | `v1` ANE (`2L C=192`) | `v2` ANE (`3L C=256`) | `v3` ANE (`Engram-33`) | **`v3.5` ANE (`Engram-34+FoK`, paired)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **HTTP `C=1` clean** | `17.68 ms` | `7.49 ms` | `0.35–0.46 ms` | `0.37 ms` | `0.48 ms` | **`0.53 ms` strict / `0.54 ms` fast (`33×`)** |
+| **HTTP `C=32` clean** | `465 req/s` (`67.7 ms`) | `936 req/s` (`33.9 ms`) | `1,643–1,768 req/s` | `2,127 req/s` strict / `2,766` fast | `2,931 req/s` strict | **`2,369 req/s` strict (`5.09×`) / `2,600 req/s` fast (`5.59×`)** |
+| **HTTP `C=32` 10%-PII** | `478 req/s` (`65.7 ms`) | `925 req/s` (`34.3 ms`) | `1,325–1,367 req/s` | `1,756 req/s` strict / `2,242` fast | `2,236 req/s` strict | **`2,035 req/s` strict (`4.26×`) / `2,206 req/s` fast (`4.62×`)** |
+| **CLI 0% PII (2k docs)** | `3,648 ms` (`39k`) | `1,699 ms` (`83k`) | — | `947 ms` strict / `637 ms` fast | `724 ms` strict / `604 ms` fast | **`953 ms` strict (`3.83×`) / `777 ms` fast (`4.69×`)** |
+| **CLI 10% PII (2k docs)** | `3,716 ms` (`F1 96.37%`) | `1,756 ms` (`F1 96.50%`) | — | `995 ms` strict / `741 ms` fast | `833 ms` strict / `741 ms` fast | **`1,083 ms` strict (`3.43×`) / `904 ms` fast (`4.11×`, `F1 97.23%`)** |
+| **CLI 50% PII (2k docs)** | `4,122 ms` (`FN=13`) | `1,922 ms` (`FN=12`) | — | `1,419 ms` strict / `1,347 ms` fast | `1,418 ms` strict / `1,395 ms` fast | **`1,540 ms` strict (`2.68×`, `FN=11`) / `1,484 ms` fast (`2.78×`)** |
+| **CLI `batch_2k` (70% PII)** | `4,058 ms` (`97.45%` ex) | `1,891 ms` (`98.00%` ex) | — | — | `1,704 ms` (`97.85%` ex) | **`1,694 ms` strict (`94k`, `97.85%` ex) / `1,698 ms` fast (`97.90%` ex)** |
+| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | `6,201 ms` strict (`3.11×`) | `5,680 ms` strict / `4,268 ms` fast | `3,108 ms` strict / `1,512 ms` thr 0 | **`3,174 ms` strict (`6.07×`) / `2,930 ms` fast (`6.57×`) / `1,842 ms` thr 0 (`10.46×`)** |
 
 - **Long-doc window-level selective routing** (13,623-tok haystack with 1 buried email): **79.3% of tokens skipped inside a single flagged doc** (`Metal GPU 151.6 ms → 43.8 ms`, `3.46×`), 100% character-identical to `--no-screen`.
 - **Direct `_ANEClient` raw throughput** (`B=16`, 4,096 tok/call): `v3` FP16 `4.066 ms` (`1.01M tok/s`) / M4 W8A8 `3.456 ms` (`1.19M tok/s`); `v3.5` (34-ch + FoK) FP16 `4.480 ms` (`0.91M tok/s`, `B=1` `0.302 ms`).
