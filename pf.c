@@ -61,6 +61,9 @@
 #if defined(PF_ANE)
 #include "pf_ane.h"
 #endif
+#if defined(PF_PROXY)
+#include "pf_proxy.h"
+#endif
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_BF16) && !defined(PF_NO_BFDOT)
 #define DOT_X(xf, xh, w, n)            dot_bfx(xh, w, n)
@@ -110,6 +113,7 @@
 static float g_skip_beta = 0.0f;   /* --skip-beta (>0) or --case-beta (<0): expert skipping */
 static int   g_slice_pad = 256;    /* --slice-pad: ±token padding around ANE-flagged windows */
 static int   g_seg_cache = 0;      /* --seg-cache / --no-seg-cache: exact inter-cascade cache */
+static const char *g_upstream = NULL; /* --upstream: reverse proxy base URL */
 static int   g_ff = FF;            /* expert intermediate width; < FF after --trim */
 static double (*g_calib)[NE][FF];  /* --calib: per-neuron sum of gate * |swiglu out| */
 static int    g_q8;                /* int8 expert weights and activations (layers >= Q8_FIRST) */
@@ -3372,6 +3376,198 @@ static void json_encode_sb(SB *b, const char *s, size_t n) {
     }
 }
 
+/* ------------------------------------------- Reversible Indexed Vault & Re-hydration */
+typedef struct {
+    int cat;
+    char *tok;  size_t tok_len;
+    char *orig; size_t orig_len;
+} VaultEntry;
+
+typedef struct {
+    VaultEntry *e;
+    size_t n, cap;
+    int counts[NCAT];
+} Vault;
+
+static void vault_free(Vault *v) {
+    for (size_t i = 0; i < v->n; i++) { free(v->e[i].tok); free(v->e[i].orig); }
+    free(v->e);
+    memset(v, 0, sizeof *v);
+}
+
+static const VaultEntry *vault_intern(Vault *v, int cat, const char *orig, size_t orig_len) {
+    for (size_t i = 0; i < v->n; i++) {
+        if (v->e[i].cat == cat && v->e[i].orig_len == orig_len &&
+            memcmp(v->e[i].orig, orig, orig_len) == 0)
+            return &v->e[i];
+    }
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->e = realloc(v->e, v->cap * sizeof *v->e);
+    }
+    int idx = ++v->counts[cat];
+    char buf[64];
+    int n = 0;
+    buf[n++] = '<';
+    for (const char *p = CAT[cat]; *p && n < 50; p++) buf[n++] = (char)(*p & ~0x20);
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "_%d>", idx);
+    VaultEntry *en = &v->e[v->n++];
+    en->cat = cat;
+    en->tok = malloc((size_t)n + 1);
+    memcpy(en->tok, buf, (size_t)n + 1);
+    en->tok_len = (size_t)n;
+    en->orig = malloc(orig_len + 1);
+    memcpy(en->orig, orig, orig_len);
+    en->orig[orig_len] = 0;
+    en->orig_len = orig_len;
+    return en;
+}
+
+static void vault_add_pair(Vault *v, const char *tok, size_t tok_len, const char *orig, size_t orig_len) {
+    if (tok_len == 0) return;
+    if (v->n == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->e = realloc(v->e, v->cap * sizeof *v->e);
+    }
+    VaultEntry *en = &v->e[v->n++];
+    en->cat = -1;
+    en->tok = malloc(tok_len + 1); memcpy(en->tok, tok, tok_len); en->tok[tok_len] = 0; en->tok_len = tok_len;
+    en->orig = malloc(orig_len + 1); memcpy(en->orig, orig, orig_len); en->orig[orig_len] = 0; en->orig_len = orig_len;
+}
+
+static void mask_doc_spans_vault_sb(const char *text, size_t text_len, const Span *sp, size_t ns,
+                                    Vault *v, SB *out) {
+    if (!v) { mask_doc_spans_sb(text, text_len, sp, ns, out); return; }
+    size_t pos = 0;
+    for (size_t i = 0; i < ns; i++) {
+        sb_put(out, text + pos, sp[i].bs - pos);
+        const VaultEntry *en = vault_intern(v, sp[i].cat, text + sp[i].bs, sp[i].be - sp[i].bs);
+        sb_put(out, en->tok, en->tok_len);
+        pos = sp[i].be;
+    }
+    sb_put(out, text + pos, text_len - pos);
+}
+
+static void vault_json_sb(const Vault *v, SB *out) {
+    sb_str(out, "{");
+    for (size_t i = 0; i < v->n; i++) {
+        if (i) sb_str(out, ",");
+        sb_str(out, "\""); json_encode_sb(out, v->e[i].tok, v->e[i].tok_len); sb_str(out, "\":\"");
+        json_encode_sb(out, v->e[i].orig, v->e[i].orig_len); sb_str(out, "\"");
+    }
+    sb_str(out, "}");
+}
+
+/* Re-hydrate all vault placeholders in s[0..n]. If json_escape != 0, JSON-escapes orig values. */
+static void vault_rehydrate_sb(const Vault *v, const char *s, size_t n, int json_escape, SB *out) {
+    if (!v || v->n == 0) { sb_put(out, s, n); return; }
+    size_t i = 0;
+    while (i < n) {
+        if (s[i] == '<') {
+            int matched = 0;
+            for (size_t k = 0; k < v->n; k++) {
+                size_t tl = v->e[k].tok_len;
+                if (i + tl <= n && memcmp(s + i, v->e[k].tok, tl) == 0) {
+                    if (json_escape) json_encode_sb(out, v->e[k].orig, v->e[k].orig_len);
+                    else             sb_put(out, v->e[k].orig, v->e[k].orig_len);
+                    i += tl;
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched) continue;
+        }
+        sb_put(out, s + i, 1);
+        i++;
+    }
+}
+
+/* Check if s[0..n] ends with a strict prefix of any vault token (e.g. "<PRIVATE_").
+ * Returns length of trailing partial prefix (0 if none). */
+static size_t vault_trailing_prefix(const Vault *v, const char *s, size_t n) {
+    if (!v || v->n == 0 || n == 0) return 0;
+    size_t scan = n < 48 ? n : 48;
+    for (size_t len = scan; len >= 1; len--) {
+        const char *p = s + n - len;
+        if (p[0] != '<') continue;
+        for (size_t k = 0; k < v->n; k++) {
+            if (len < v->e[k].tok_len && memcmp(p, v->e[k].tok, len) == 0)
+                return len;
+        }
+    }
+    return 0;
+}
+
+/* Parse top-level "vault": {"<KEY>": "VAL", ...} object from JSON body s[0..n]. */
+static int vault_parse_json(const char *s, size_t n, Vault *v) {
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    if (i >= n || s[i] != '{') return 0;
+    i++;
+    int depth = 1;
+    while (i < n && depth > 0) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+        if (i >= n) break;
+        if (s[i] == '}') { depth--; i++; continue; }
+        if (depth == 1 && s[i] == '"') {
+            size_t ks = ++i;
+            while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+            size_t ke = i; if (i < n) i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= n || s[i] != ':') continue;
+            i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (ke - ks == 5 && !memcmp(s + ks, "vault", 5) && i < n && s[i] == '{') {
+                i++;
+                while (i < n) {
+                    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+                    if (i >= n || s[i] == '}') { if (i < n) i++; return 1; }
+                    if (s[i] != '"') return 0;
+                    size_t tk_s = ++i;
+                    while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                    size_t tk_e = i; if (i < n) i++;
+                    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                    if (i >= n || s[i] != ':') return 0;
+                    i++;
+                    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                    if (i >= n || s[i] != '"') return 0;
+                    size_t vl_s = ++i;
+                    while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                    size_t vl_e = i; if (i < n) i++;
+                    size_t dl1 = 0, dl2 = 0;
+                    char *k_dec = json_decode(s + tk_s, tk_e - tk_s, &dl1);
+                    char *v_dec = json_decode(s + vl_s, vl_e - vl_s, &dl2);
+                    vault_add_pair(v, k_dec, dl1, v_dec, dl2);
+                    free(k_dec); free(v_dec);
+                }
+                return 1;
+            }
+        }
+        if (s[i] == '"') { i++; while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; } if (i < n) i++; }
+        else if (s[i] == '{' || s[i] == '[') { depth++; i++; }
+        else if (s[i] == '}' || s[i] == ']') { depth--; i++; }
+        else i++;
+    }
+    return 0;
+}
+
+static void emit_doc_vault(const char *text, size_t text_len, const TokBuf *tk,
+                           const float *lp, int use_argmax) {
+    Span *sp = malloc((tk->n + 1) * sizeof *sp);
+    size_t ns = doc_spans(text, text_len, tk, lp, use_argmax, sp);
+    Vault v = {0};
+    SB masked = {0}, out = {0};
+    mask_doc_spans_vault_sb(text, text_len, sp, ns, &v, &masked);
+    sb_str(&out, "{\"redacted\":\"");
+    json_encode_sb(&out, masked.p, masked.n);
+    sb_str(&out, "\",\"vault\":");
+    vault_json_sb(&v, &out);
+    sb_str(&out, "}\n");
+    fwrite(out.p, 1, out.n, stdout);
+    free(out.p); free(masked.p); free(sp);
+    vault_free(&v);
+}
+
 static void jw_value(JW *w) {
     jw_ws(w);
     if (w->err || w->i >= w->n) { w->err = 1; return; }
@@ -3436,18 +3632,20 @@ static void jw_value(JW *w) {
  * text. The server depends only on this interface; adding a format is one
  * table row. The response is the request payload with those values masked. */
 typedef struct { const char *route; const char *const *pats; int mode; } Adapter;
-/* mode: 0 = redact splice, 1 = OpenAI /v1/moderations, 2 = /v1/decisions */
+/* mode: 0=redact splice, 1=/v1/moderations, 2=/v1/decisions, 3=OpenAI proxy, 4=Anthropic proxy */
 static const char *const PAT_PLAIN[]    = {"text", "texts.*", NULL};
 static const char *const PAT_OPENAI[]   = {"messages.*.content", "messages.*.content.*.text", NULL};
 static const char *const PAT_ANTHROPIC[] =
     {"system", "system.*.text", "messages.*.content", "messages.*.content.*.text", NULL};
 static const char *const PAT_DECISION[] = {"input", "input.*", "input.*.text", NULL};
 static const Adapter ADAPTERS[] = {
-    {"/redact",           PAT_PLAIN,     0},
-    {"/redact/openai",    PAT_OPENAI,    0},
-    {"/redact/anthropic", PAT_ANTHROPIC, 0},
-    {"/v1/moderations",   PAT_DECISION,  1},
-    {"/v1/decisions",     PAT_DECISION,  2},
+    {"/redact",              PAT_PLAIN,     0},
+    {"/redact/openai",       PAT_OPENAI,    0},
+    {"/redact/anthropic",    PAT_ANTHROPIC, 0},
+    {"/v1/moderations",      PAT_DECISION,  1},
+    {"/v1/decisions",        PAT_DECISION,  2},
+    {"/v1/chat/completions", PAT_OPENAI,    3},
+    {"/v1/messages",         PAT_ANTHROPIC, 4},
 };
 
 /* Non-blocking client disconnect / deadline check (pipeline-safe via MSG_PEEK).
@@ -3875,6 +4073,253 @@ static void sb_f4(SB *b, float v) {
     if (n > 0) sb_put(b, t, (size_t)n);
 }
 
+/* Check if top-level JSON body has "vault": true */
+static int json_has_vault_true(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    if (i >= n || s[i] != '{') return 0;
+    i++;
+    int depth = 1;
+    while (i < n && depth > 0) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+        if (i >= n) break;
+        if (s[i] == '}') { depth--; i++; continue; }
+        if (depth == 1 && s[i] == '"') {
+            size_t ks = ++i;
+            while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+            size_t ke = i; if (i < n) i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= n || s[i] != ':') continue;
+            i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (ke - ks == 5 && !memcmp(s + ks, "vault", 5) && i + 4 <= n && !memcmp(s + i, "true", 4))
+                return 1;
+        }
+        if (s[i] == '"') { i++; while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; } if (i < n) i++; }
+        else if (s[i] == '{' || s[i] == '[') { depth++; i++; }
+        else if (s[i] == '}' || s[i] == ']') { depth--; i++; }
+        else i++;
+    }
+    return 0;
+}
+
+static int hdr_extract(const char *h, size_t n, const char *name, char *dst, size_t dst_cap) {
+    size_t nl = strlen(name);
+    for (size_t i = 0; i + nl < n; i++) {
+        if ((i == 0 || h[i - 1] == '\n') && !strncasecmp(h + i, name, nl)) {
+            size_t j = i + nl;
+            while (j < n && (h[j] == ' ' || h[j] == '\t')) j++;
+            size_t k = j;
+            while (k < n && h[k] != '\r' && h[k] != '\n') k++;
+            size_t len = k - j;
+            if (len >= dst_cap) len = dst_cap - 1;
+            memcpy(dst, h + j, len);
+            dst[len] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#if defined(PF_PROXY)
+static int write_all_fd(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return -1;
+        p += w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int write_http_chunk(int fd, const char *p, size_t n) {
+    if (n == 0) return 0;
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof hdr, "%zx\r\n", n);
+    if (write_all_fd(fd, hdr, (size_t)hl) < 0) return -1;
+    if (write_all_fd(fd, p, n) < 0) return -1;
+    return write_all_fd(fd, "\r\n", 2);
+}
+
+typedef struct {
+    int fd;
+    const Vault *v;
+    int status;
+    int is_sse;
+    int hdr_sent;
+    int write_err;
+    char ctype[128];
+    SB body;       /* buffered body when !is_sse */
+    SB lbuf;       /* line accumulator when is_sse */
+    char carry[64];/* partial "<PRIVATE_..." token carried across SSE deltas */
+    size_t carry_len;
+} ProxyCtx;
+
+/* Rehydrate a single SSE line (handling both intact placeholders and token-split deltas). */
+static void proxy_process_sse_line(ProxyCtx *pc, const char *line, size_t len) {
+    if (pc->write_err) return;
+    if (!pc->v || pc->v->n == 0) {
+        if (write_http_chunk(pc->fd, line, len) < 0) pc->write_err = 1;
+        return;
+    }
+    /* Match "data: {...}" JSON SSE event */
+    if (len > 7 && !memcmp(line, "data: {", 7)) {
+        /* Find delta text field: "content":"..." (OpenAI) or "text":"..." (Anthropic) */
+        const char *key = NULL;
+        size_t klen = 0;
+        const char *p1 = memmem(line + 6, len - 6, "\"content\":\"", 11);
+        const char *p2 = memmem(line + 6, len - 6, "\"text\":\"", 8);
+        if (p1) { key = p1; klen = 11; }
+        else if (p2) { key = p2; klen = 8; }
+        if (key) {
+            size_t vs = (size_t)(key - line) + klen;
+            size_t ve = vs;
+            while (ve < len && line[ve] != '"') {
+                if (line[ve] == '\\' && ve + 1 < len) ve++;
+                ve++;
+            }
+            if (ve < len && line[ve] == '"') {
+                size_t dlen = 0;
+                char *dec = json_decode(line + vs, ve - vs, &dlen);
+                SB combined = {0};
+                if (pc->carry_len) sb_put(&combined, pc->carry, pc->carry_len);
+                sb_put(&combined, dec, dlen);
+                free(dec);
+                pc->carry_len = 0;
+
+                SB rehyd = {0};
+                vault_rehydrate_sb(pc->v, combined.p, combined.n, 0, &rehyd);
+                free(combined.p);
+
+                size_t tail = vault_trailing_prefix(pc->v, rehyd.p, rehyd.n);
+                if (tail > 0 && tail < sizeof(pc->carry)) {
+                    memcpy(pc->carry, rehyd.p + rehyd.n - tail, tail);
+                    pc->carry_len = tail;
+                    rehyd.n -= tail;
+                }
+
+                SB out_ln = {0};
+                sb_put(&out_ln, line, vs);
+                json_encode_sb(&out_ln, rehyd.p, rehyd.n);
+                sb_put(&out_ln, line + ve, len - ve);
+                if (write_http_chunk(pc->fd, out_ln.p, out_ln.n) < 0) pc->write_err = 1;
+                free(out_ln.p); free(rehyd.p);
+                return;
+            }
+        }
+        /* Fallback for JSON SSE without delta text field: simple JSON-safe rehydrate */
+        SB out_ln = {0};
+        vault_rehydrate_sb(pc->v, line, len, 1, &out_ln);
+        if (write_http_chunk(pc->fd, out_ln.p, out_ln.n) < 0) pc->write_err = 1;
+        free(out_ln.p);
+        return;
+    }
+    /* On stream end ("data: [DONE]"), flush any leftover non-matching partial carry */
+    if (pc->carry_len && len >= 12 && !memcmp(line, "data: [DONE]", 12)) {
+        SB flush_ev = {0};
+        sb_str(&flush_ev, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+        json_encode_sb(&flush_ev, pc->carry, pc->carry_len);
+        sb_str(&flush_ev, "\"}}]}\n\n");
+        pc->carry_len = 0;
+        if (write_http_chunk(pc->fd, flush_ev.p, flush_ev.n) < 0) pc->write_err = 1;
+        free(flush_ev.p);
+    }
+    if (write_http_chunk(pc->fd, line, len) < 0) pc->write_err = 1;
+}
+
+static int proxy_on_hdr(int status_code, const char *content_type, void *ctx) {
+    ProxyCtx *pc = (ProxyCtx *)ctx;
+    pc->status = status_code;
+    snprintf(pc->ctype, sizeof pc->ctype, "%s", content_type ? content_type : "application/json");
+    pc->is_sse = (strstr(pc->ctype, "text/event-stream") != NULL);
+    if (pc->is_sse) {
+        char hdr[320];
+        int hl = snprintf(hdr, sizeof hdr,
+                          "HTTP/1.1 %d OK\r\nContent-Type: %s\r\n"
+                          "Transfer-Encoding: chunked\r\nCache-Control: no-cache\r\n"
+                          "Connection: close\r\n\r\n",
+                          status_code, pc->ctype);
+        if (write_all_fd(pc->fd, hdr, (size_t)hl) < 0) { pc->write_err = 1; return -1; }
+        pc->hdr_sent = 1;
+    }
+    return 0;
+}
+
+static int proxy_on_data(const uint8_t *data, size_t len, void *ctx) {
+    ProxyCtx *pc = (ProxyCtx *)ctx;
+    if (pc->write_err) return -1;
+    if (!pc->is_sse) {
+        sb_put(&pc->body, data, len);
+        return 0;
+    }
+    sb_put(&pc->lbuf, data, len);
+    size_t start = 0;
+    for (size_t i = 0; i < pc->lbuf.n; i++) {
+        if (pc->lbuf.p[i] == '\n') {
+            proxy_process_sse_line(pc, pc->lbuf.p + start, i - start + 1);
+            start = i + 1;
+            if (pc->write_err) return -1;
+        }
+    }
+    if (start > 0) {
+        size_t rem = pc->lbuf.n - start;
+        if (rem > 0) memmove(pc->lbuf.p, pc->lbuf.p + start, rem);
+        pc->lbuf.n = rem;
+    }
+    return 0;
+}
+
+static void proxy_forward_and_rehydrate(int fd, const char *route, const char *req_hdr, size_t hdr_end,
+                                        const char *redacted_body, size_t body_len, const Vault *v) {
+    const char *base = g_upstream;
+    if (!base) base = (!strcmp(route, "/v1/messages")) ? "https://api.anthropic.com" : "https://api.openai.com";
+    char url[512];
+    size_t bl = strlen(base);
+    while (bl > 0 && base[bl - 1] == '/') bl--;
+    snprintf(url, sizeof url, "%.*s%s", (int)bl, base, route);
+
+    static const char *const FWD_HDRS[] = {
+        "authorization:", "x-api-key:", "anthropic-version:",
+        "anthropic-beta:", "openai-organization:", "openai-project:"
+    };
+    static const char *const FWD_NAMES[] = {
+        "Authorization", "x-api-key", "anthropic-version",
+        "anthropic-beta", "OpenAI-Organization", "OpenAI-Project"
+    };
+    char hvals[6][512];
+    ProxyHeader ph[6];
+    size_t nph = 0;
+    for (size_t i = 0; i < 6; i++) {
+        if (hdr_extract(req_hdr, hdr_end, FWD_HDRS[i], hvals[i], sizeof hvals[i])) {
+            ph[nph].name = FWD_NAMES[i];
+            ph[nph].val = hvals[i];
+            nph++;
+        }
+    }
+
+    ProxyCtx pc;
+    memset(&pc, 0, sizeof pc);
+    pc.fd = fd; pc.v = v; pc.status = 200;
+    int rc = pf_proxy_post(url, ph, nph, (const uint8_t *)redacted_body, body_len,
+                           proxy_on_hdr, proxy_on_data, &pc);
+    if (rc != 0 && !pc.hdr_sent) {
+        http_send(fd, "502 Bad Gateway", "{\"error\":\"upstream request failed\"}", 35);
+    } else if (pc.is_sse) {
+        if (!pc.write_err && pc.lbuf.n > 0)
+            proxy_process_sse_line(&pc, pc.lbuf.p, pc.lbuf.n);
+        if (!pc.write_err) write_all_fd(fd, "0\r\n\r\n", 5);
+        t_keep = 0;
+    } else {
+        SB rehyd = {0};
+        vault_rehydrate_sb(v, pc.body.p, pc.body.n, 1, &rehyd);
+        char st[32];
+        snprintf(st, sizeof st, "%d %s", pc.status, pc.status == 200 ? "OK" : "Upstream");
+        http_send(fd, st, rehyd.p, rehyd.n);
+        free(rehyd.p);
+    }
+    free(pc.body.p); free(pc.lbuf.p);
+}
+#endif
+
 static int http_handle(int fd, int use_argmax, SB *carry) {
     SB req = *carry;
     *carry = (SB){0};
@@ -3905,6 +4350,11 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
     }
     char method[8] = {0}, path[128] = {0}, ver[16] = {0};
     sscanf(req.p, "%7s %127s %15s", method, path, ver);
+    char query[128] = {0};
+    {
+        char *qm = strchr(path, '?');
+        if (qm) { snprintf(query, sizeof query, "%s", qm + 1); *qm = 0; }
+    }
     t_keep = g_keepalive && (!strcmp(ver, "HTTP/1.1")
                              ? !hdr_has(req.p, hdr_end, "connection:", "close")
                              : hdr_has(req.p, hdr_end, "connection:", "keep-alive"));
@@ -3936,6 +4386,36 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
         http_send(fd, "200 OK", "{\"status\":\"ok\"}", 15);
         free(req.p); return t_keep;
     }
+    if (!strcmp(method, "POST") && !strcmp(path, "/rehydrate")) {
+        presub_release();
+        Vault v = {0};
+        vault_parse_json(req.p + hdr_end, body_len, &v);
+        JW rw = { .s = req.p + hdr_end, .n = body_len, .pats = PAT_PLAIN,
+                  .i = 0, .depth = 0, .f = NULL, .nf = 0, .fcap = 0, .err = 0 };
+        jw_value(&rw);
+        if (rw.err) {
+            http_send(fd, "400 Bad Request", "{\"error\":\"invalid JSON\"}", 24);
+        } else {
+            SB out2 = {0};
+            size_t pos = 0;
+            for (size_t i = 0; i < rw.nf; i++) {
+                sb_put(&out2, rw.s + pos, rw.f[i].vs - pos);
+                sb_str(&out2, "\"");
+                SB rest = {0};
+                vault_rehydrate_sb(&v, rw.f[i].txt, rw.f[i].len, 0, &rest);
+                json_encode_sb(&out2, rest.p, rest.n);
+                free(rest.p);
+                sb_str(&out2, "\"");
+                pos = rw.f[i].ve;
+            }
+            sb_put(&out2, rw.s + pos, rw.n - pos);
+            http_send(fd, "200 OK", out2.p, out2.n);
+            free(out2.p);
+        }
+        for (size_t i = 0; i < rw.nf; i++) free(rw.f[i].txt);
+        free(rw.f); vault_free(&v); free(req.p);
+        return t_keep;
+    }
     const Adapter *ad = NULL;
     for (size_t i = 0; i < sizeof ADAPTERS / sizeof *ADAPTERS; i++)
         if (!strcmp(path, ADAPTERS[i].route)) ad = &ADAPTERS[i];
@@ -3952,10 +4432,14 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
     }
     {
         DecOpts dopt = {0};
-        if (ad->mode > 0) parse_decision_opts(w.s, w.n, &dopt);
+        if (ad->mode == 1 || ad->mode == 2) parse_decision_opts(w.s, w.n, &dopt);
+        int is_proxy = (ad->mode == 3 || ad->mode == 4);
+        int want_vault = is_proxy || (ad->mode == 0 && (strstr(query, "vault=1") != NULL ||
+                                                        strstr(query, "vault=true") != NULL ||
+                                                        json_has_vault_true(w.s, w.n)));
         int allow_cache_read  = g_seg_cache && (dopt.tier != 2);
         int allow_cache_write = g_seg_cache && (dopt.tier == 0);
-        int want_cat = (ad->mode > 0);
+        int want_cat = (ad->mode == 1 || ad->mode == 2);
         int use_ane = g_ane && (dopt.tier != 2);
 
         Doc *docs = calloc(w.nf ? w.nf : 1, sizeof *docs);
@@ -4013,7 +4497,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                             tier[idx] = 2; /* ane_direct */
                         } else {
                             /* fl[k] == 1: deferred to 1.5B MoE unless System-1 decision_only mode */
-                            if (ad->mode > 0 && dopt.tier == 1 && !dopt.include_redacted && !dopt.include_spans) {
+                            if ((ad->mode == 1 || ad->mode == 2) && dopt.tier == 1 && !dopt.include_redacted && !dopt.include_spans) {
                                 tier[idx] = 1; /* System-1 ANE-only decision */
                             } else {
                                 tier[idx] = 3; /* moe */
@@ -4061,8 +4545,10 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             http_send(fd, "408 Request Timeout", "{\"error\":\"request timed out\"}", 29);
         } else if (aborted == 1) {
             t_keep = 0; /* client disconnected — drop silently */
-        } else if (ad->mode == 0) {
-            /* Standard /redact, /redact/openai, /redact/anthropic JSON splice */
+        } else if (ad->mode == 0 || is_proxy) {
+            /* Standard /redact, /redact/openai, /redact/anthropic JSON splice OR Reverse Proxy */
+            Vault vault = {0};
+            Vault *vp = want_vault ? &vault : NULL;
             SB out2 = {0};
             size_t pos = 0;
             for (size_t i = 0; i < w.nf; i++) {
@@ -4075,7 +4561,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                         Span *sp = malloc((docs[i].tk.n + 1) * sizeof *sp);
                         size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
                         SB masked = {0};
-                        mask_doc_spans_sb(docs[i].txt, docs[i].len, sp, ns, &masked);
+                        mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
                         json_encode_sb(&out2, masked.p, masked.n);
                         free(masked.p); free(sp);
                     }
@@ -4101,7 +4587,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                         Span *sp = malloc((tn + 1) * sizeof *sp);
                         size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
                         SB masked = {0};
-                        mask_doc_spans_sb(docs[i].txt, docs[i].len, sp, ns, &masked);
+                        mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
                         json_encode_sb(&out2, masked.p, masked.n);
                         free(masked.p); free(sp);
                     }
@@ -4111,8 +4597,29 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                 pos = w.f[i].ve;
             }
             sb_put(&out2, w.s + pos, w.n - pos);
-            http_send(fd, "200 OK", out2.p, out2.n);
+            if (is_proxy) {
+#if defined(PF_PROXY)
+                proxy_forward_and_rehydrate(fd, path, req.p, hdr_end, out2.p, out2.n, &vault);
+#else
+                http_send(fd, "501 Not Implemented", "{\"error\":\"proxy requires macOS NSURLSession\"}", 45);
+#endif
+            } else {
+                if (want_vault) {
+                    /* Inject ,"vault":{...} right before the closing '}' of the JSON object */
+                    size_t end = out2.n;
+                    while (end > 0 && (out2.p[end - 1] == ' ' || out2.p[end - 1] == '\t' ||
+                                       out2.p[end - 1] == '\r' || out2.p[end - 1] == '\n')) end--;
+                    if (end > 0 && out2.p[end - 1] == '}') {
+                        out2.n = end - 1;
+                        sb_str(&out2, ",\"vault\":");
+                        vault_json_sb(&vault, &out2);
+                        sb_str(&out2, "}");
+                    }
+                }
+                http_send(fd, "200 OK", out2.p, out2.n);
+            }
             free(out2.p);
+            vault_free(&vault);
         } else {
             /* OpenAI-compatible Decision API: POST /v1/moderations (mode 1) & POST /v1/decisions (mode 2) */
             pthread_mutex_lock(&bq_mu);
@@ -4264,7 +4771,7 @@ static void http_serve(int port, int n_ctx, int use_argmax) {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr = { htonl(INADDR_LOOPBACK) } };
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4096)) die("bind/listen failed");
-    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic, /v1/moderations, /v1/decisions)\n", port);
+    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic, /rehydrate, /v1/moderations, /v1/decisions, /v1/chat/completions, /v1/messages)\n", port);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
@@ -4448,7 +4955,7 @@ static void dump_teacher_bin(const char *path, const Doc *docs, size_t ndoc, siz
 
 int main(int argc, char **argv) {
     const char *model_dir = getenv("PF_MODEL") ? getenv("PF_MODEL") : "model";
-    int n_ctx = 4096, json = 0, use_argmax = 0, stats = 0, dump = 0;
+    int n_ctx = 4096, json = 0, use_argmax = 0, stats = 0, dump = 0, vault_cli = 0;
     int lines = 0, batch_tok = 0, serve_port = 0, exact = 0, q8 = -1, want_metal = -1, want_hetero = -1, want_ane = -1, want_seg_cache = -1;
     const char *file = NULL, *trim = NULL, *calib = NULL, *dump_teacher = NULL, *screen_mode = "strict";
     float screen_thresh = -1000.0f, direct_margin = -1000.0f;
@@ -4457,6 +4964,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[a], "--model") && a + 1 < argc) model_dir = argv[++a];
         else if (!strcmp(argv[a], "--ctx") && a + 1 < argc) n_ctx = atoi(argv[++a]);
         else if (!strcmp(argv[a], "-j") || !strcmp(argv[a], "--json")) json = 1;
+        else if (!strcmp(argv[a], "--vault")) vault_cli = 1;
+        else if (!strcmp(argv[a], "--upstream") && a + 1 < argc) g_upstream = argv[++a];
         else if (!strcmp(argv[a], "--argmax")) use_argmax = 1;
         else if (!strcmp(argv[a], "--stats")) stats = 1;
         else if (!strcmp(argv[a], "--dump-logprobs")) dump = 1;
@@ -4910,7 +5419,10 @@ int main(int argc, char **argv) {
         free(docs); free(dup_map);
         docs = all_docs; ndoc = all_ndoc; total_tok = all_tok;
     }
-    if (ndoc >= 16) {
+    if (vault_cli) {
+        for (size_t dd = 0; dd < ndoc; dd++)
+            emit_doc_vault(docs[dd].txt, docs[dd].len, &docs[dd].tk, docs[dd].lp, use_argmax);
+    } else if (ndoc >= 16) {
         size_t blk = 32, nb = (ndoc + blk - 1) / blk;
         SB *outs = calloc(nb, sizeof *outs);
         ParDecCtx dc = { docs, outs, ndoc, blk, json, use_argmax };
