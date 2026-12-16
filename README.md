@@ -19,7 +19,7 @@ flowchart TB
     subgraph T1 ["Tier 1: Apple Neural Engine (Double-Buffered Direct ANE + B=16 Micro-Batcher)"]
         direction LR
         ENG["8-Head Token + Byte-Polynomial Engram (67.1M INT8 mmap, NEON gather)"]:::mem
-        ANE["4L ALiBi-CCAA + FactorEngram + 33-Class BIOES + 34th Decoupled FoK"]:::ane
+        ANE["4L ALiBi-CCAA + FactorEngram + 33-Class BIOES + Decoupled FoK"]:::ane
         ENG --> ANE
     end
 
@@ -64,41 +64,40 @@ flowchart TB
     style T2 fill:#FFF7FA,stroke:#F9A8D4,color:#1E293B,stroke-width:1.5px
 ```
 
-## Latest Benchmarks (Apple M4 Max, High Power Mode)
+## Benchmarks (Apple M4 Max, High Power Mode)
 
-Paired end-to-end measurements comparing `v4` (`4L CCAA + 8-Head Byte-Polynomial
-Engram + Decoupled FoK`) against original CPU `pf` (`pf_orig`, SME2+int8). HTTP
-rows below are **100% unique uncached requests (`--no-seg-cache`)** unless noted.
-See [docs/benchmarks.md](docs/benchmarks.md) for historical M2 Air, CPU, and
-`v1 → v2 → v3 → v3.5 → v4` progression numbers.
+Paired end-to-end throughput (`tok/s` and `req/s`) comparing the ANE Engram
+Cascade against original CPU `pf` (`pf_orig`, SME2+int8). HTTP rows are **100%
+unique uncached requests (`--no-seg-cache`, ~71 tok/req)** unless noted. See
+[docs/benchmarks.md](docs/benchmarks.md) for detailed breakdowns and historical
+runs.
 
-| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`v4 strict`, `99.965%` F1)** | `./pf --screen-mode fast` (`99.915%` F1) | `./pf --screen-mode turbo` (`99.797%` F1) |
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.97%` F1)** | `./pf --screen-mode fast` (`99.92%` F1) | `./pf --screen-mode turbo` (`99.80%` F1) |
 |---|---:|---:|---:|---:|---:|
 | **HTTP `C=1` clean** | `17.56 ms` | `7.58 ms` | **`0.66 ms` (`26.6×`)** | **`0.64 ms` (`27.4×`)** | **`0.64 ms` (`27.4×`)** |
-| **HTTP `C=32` clean (uncached)** | `483 req/s` (`65.5 ms`) | `927 req/s` (`34.3 ms`) | **`2,290 req/s` (`3.3 ms`, `4.74×`)** | **`2,562 req/s` (`3.6 ms`, `5.30×`)** | **`2,949 req/s` (`3.2 ms`, `6.11×`)** |
-| **HTTP `C=32` 10%-PII (uncached)** | `452 req/s` (`68.2 ms`) | `936 req/s` (`33.6 ms`) | **`1,819 req/s` (`3.7 ms`, `4.02×`)** | **`2,047 req/s` (`3.5 ms`, `4.53×`)** | **`2,272 req/s` (`3.6 ms`, `5.03×`)** |
-| **HTTP `C=32` `/v1/decisions` (`ane`)** | `452 req/s` (`68.2 ms`) | `881 req/s` (`35.8 ms`) | **`3,406 req/s` (`9.4 ms`, `7.54×`)** | **`4,012 req/s` (`6.5 ms`, `8.88×`)** | **`3,490 req/s` (`9.6 ms`, `7.72×`)** |
-| **HTTP `C=32` multi-turn (`SegCache`)** | `452 req/s` (`68.2 ms`) | `5,620 req/s` (`1.7 ms`) | **`5,976 req/s` (`1.2 ms`, `13.2×`)** | **`5,736 req/s` (`1.6 ms`, `12.7×`)** | **`5,806 req/s` (`1.6 ms`, `12.8×`)** |
-| **CLI 0% PII (2k docs)** | `3,670 ms` (`39k tok/s`) | `1,828 ms` (`77k`) | **`997 ms` (`142k`, `3.68×`)** | **`1,063 ms` (`133k`, `3.45×`)** | **`921 ms` (`153k`, `3.98×`)** |
-| **CLI 10% PII (2k docs)** | `4,041 ms` (`36k tok/s`) | `1,846 ms` (`78k`) | **`1,120 ms` (`129k`, `3.61×`)** | **`993 ms` (`145k`, `4.07×`)** | **`983 ms` (`147k`, `4.11×`)** |
-| **CLI 50% PII (2k docs)** | `3,994 ms` (`39k tok/s`) | `1,853 ms` (`84k`) | **`1,535 ms` (`102k`, `2.60×`)** | **`1,747 ms` (`89k`, `2.29×`)** | **`1,576 ms` (`99k`, `2.53×`)** |
-| **Unseen Real Clean (815k tok)** | `19,744 ms` (`41k`) | `9,719 ms` (`84k`) | **`3,848 ms` (`212k`, `5.13×`)** | **`3,193 ms` (`255k`, `6.18×`)** | **`2,983 ms` (`273k`, `6.62×`)** |
+| **HTTP `C=32` clean (uncached)** | `34k tok/s` (`483 req/s`) | `66k tok/s` (`927 req/s`) | **`162k tok/s` (`2,290 req/s`, `4.7×`)** | **`182k tok/s` (`2,562 req/s`, `5.3×`)** | **`209k tok/s` (`2,949 req/s`, `6.1×`)** |
+| **HTTP `C=32` 10%-PII (uncached)** | `32k tok/s` (`452 req/s`) | `67k tok/s` (`936 req/s`) | **`130k tok/s` (`1,819 req/s`, `4.0×`)** | **`146k tok/s` (`2,047 req/s`, `4.5×`)** | **`162k tok/s` (`2,272 req/s`, `5.0×`)** |
+| **HTTP `C=32` `/v1/decisions` (`ane`)** | `32k tok/s` (`452 req/s`) | `63k tok/s` (`881 req/s`) | **`245k tok/s` (`3,406 req/s`, `7.5×`)** | **`288k tok/s` (`4,012 req/s`, `8.9×`)** | **`251k tok/s` (`3,490 req/s`, `7.7×`)** |
+| **HTTP `C=32` multi-turn (`SegCache`)** | `32k tok/s` (`452 req/s`) | `401k tok/s` (`5,620 req/s`) | **`424k tok/s` (`5,976 req/s`, `13.2×`)** | **`409k tok/s` (`5,736 req/s`, `12.7×`)** | **`414k tok/s` (`5,806 req/s`, `12.8×`)** |
+| **CLI 0% PII (2k docs)** | `38.5k tok/s` (`3.67 s`) | `77.2k tok/s` (`1.83 s`) | **`141.6k tok/s` (`1.00 s`, `3.7×`)** | **`132.9k tok/s` (`1.06 s`, `3.5×`)** | **`153.2k tok/s` (`0.92 s`, `4.0×`)** |
+| **CLI 10% PII (2k docs)** | `35.7k tok/s` (`4.04 s`) | `78.1k tok/s` (`1.85 s`) | **`128.7k tok/s` (`1.12 s`, `3.6×`)** | **`145.1k tok/s` (`0.99 s`, `4.1×`)** | **`146.6k tok/s` (`0.98 s`, `4.1×`)** |
+| **CLI 50% PII (2k docs)** | `39.1k tok/s` (`3.99 s`) | `84.3k tok/s` (`1.85 s`) | **`101.7k tok/s` (`1.54 s`, `2.6×`)** | **`89.4k tok/s` (`1.75 s`, `2.3×`)** | **`99.1k tok/s` (`1.58 s`, `2.5×`)** |
+| **Unseen Real Clean (815k tok)** | `41.3k tok/s` (`19.74 s`) | `83.9k tok/s` (`9.72 s`) | **`211.9k tok/s` (`3.85 s`, `5.1×`)** | **`255.3k tok/s` (`3.19 s`, `6.2×`)** | **`273.4k tok/s` (`2.98 s`, `6.6×`)** |
 
 - **Zero accuracy compromise:** `--no-screen` Metal BF16+FP32 achieves higher
   exact agreement than `pf_orig` (`98.00%` vs `97.45%`); `--exact` is
   bit-identical to the reference CPU path.
-- **Direct ANE PII fast-exit (`v4`):** Unseen `test.bin` (8,183 docs, 21,733
-  spans) reaches **`99.965%` F1** in `strict` (`+72%` more direct-PII than
-  `v3.5`), **`99.915%`** in `fast`, and **`99.797%`** in `turbo` (`48.9%` of
-  all 55%-PII docs resolved 100% on ANE).
+- **Unseen cascade accuracy (8,183 docs, 21,733 spans):** **`99.965%` F1** in
+  `strict` (`99.945%` recall), **`99.915%`** in `fast`, and **`99.797%`** in
+  `turbo` (`48.9%` of 55%-PII docs resolved 100% on ANE).
 
 ## Quick Start (HTTP Server & Reverse Proxy — Recommended Default)
 
 ### 1. One-Command Build & Model Setup
 
 `make setup` builds `./pf`, downloads `openai/privacy-filter` +
-`o200k_base.tiktoken`, and on Apple Silicon automatically fetches our prebuilt
-`v4` ANE Engram cascade from
+`o200k_base.tiktoken`, and on Apple Silicon automatically fetches the prebuilt
+ANE Engram cascade from
 [ctrltokyo/privacy-filter-ane-engram](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram)
 (uses `hf` if installed, or pure `curl` with zero Python dependencies):
 
@@ -106,7 +105,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for historical M2 Air, CPU, and
 make setup
 ```
 
-*(Or install via Homebrew formula: `brew install --HEAD Formula/pf.rb && pf-setup --no-build`. Non-Apple-Silicon / Linux hosts automatically skip ANE weights and run on SIMD CPU.)*
+*(Or install via Homebrew: `brew install --HEAD Formula/pf.rb && pf-setup --no-build`. Non-Apple-Silicon / Linux hosts automatically skip ANE weights and run on SIMD CPU.)*
 
 ### 2. Run the HTTP/1.1 Server, Decision API, or Reversible LLM Proxy
 
@@ -168,7 +167,7 @@ the fastest accurate configuration automatically:
 
 | Host | Default Runtime Path |
 |---|---|
-| **Apple M4+ (macOS)** | Direct ANE `v4` cascade (if assets present) + Metal BF16/FP32 GPU + concurrent CPU SME2 (`>= 32k` tok) + cached SME2 for short CLI (`< 512` tok) |
+| **Apple M4+ (macOS)** | Direct ANE Engram cascade (if assets present) + Metal BF16/FP32 GPU + concurrent CPU SME2 (`>= 32k` tok) + cached SME2 for short CLI (`< 512` tok) |
 | **Apple M3 (macOS)** | Direct ANE cascade (if present) + Metal BF16/FP32 GPU |
 | **Apple M1 / M2 (macOS)** | Direct ANE cascade (if present) + NEON `BFDOT` CPU (`--int8` opt-in) |
 | **Linux (x86-64 / Graviton)** | `AVX2+FMA` or `NEON+BFDOT` (or scalar C) + pthread pool (`cc -O3 -std=c11 -march=native -pthread -o pf pf.c -lm`) |
@@ -189,9 +188,9 @@ the fastest accurate configuration automatically:
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — Direct ANE `v4` 4L-CCAA + 8-head Byte-Polynomial Engram cascade, double-buffered `IOSurface` pipelining, `AneBatcher`, `SegCache`, reversible SSE proxy, Metal BF16+FP32 GPU, and SME2 kernels.
-- [docs/benchmarks.md](docs/benchmarks.md) — Full M4 Max progression (`v1 → v2 → v3 → v3.5 → v4`), unseen `test.bin` F1/recall tables, `CASE` vs `--skip-beta`, `--slice-pad` study, and historical M2 Air & CPU `opf` benchmarks.
-- [docs/training.md](docs/training.md) — Offline distillation & `ArtDistill` reproduction for the `v4` ANE cascade.
+- [docs/architecture.md](docs/architecture.md) — Direct ANE 4L-CCAA + 8-head Byte-Polynomial Engram cascade, double-buffered `IOSurface` pipelining, `AneBatcher`, `SegCache`, reversible SSE proxy, Metal BF16+FP32 GPU, and SME2 kernels.
+- [docs/benchmarks.md](docs/benchmarks.md) — Detailed M4 Max benchmark history, unseen `test.bin` F1/recall tables, `CASE` vs `--skip-beta`, `--slice-pad` study, and historical M2 Air & CPU `opf` benchmarks.
+- [docs/training.md](docs/training.md) — Offline distillation & `ArtDistill` reproduction for the ANE cascade.
 - [docs/tuning.md](docs/tuning.md) — Complete CLI/env reference, portability builds, and approximate modes (`--trim`, `--case-beta`, `--skip-beta`, `--slice-pad`, `--int8`).
 
 Categories: `account_number`, `private_address`, `private_date`,
