@@ -3536,12 +3536,12 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             AneDoc s_ad[32]; uint8_t s_fl[32];
             AneDoc *ad = w.nf <= 32 ? s_ad : malloc(w.nf * sizeof *ad);
             uint8_t *fl = w.nf <= 32 ? s_fl : malloc(w.nf);
-            for (size_t i = 0; i < w.nf; i++) ad[i] = (AneDoc){ docs[i].tk.id, docs[i].tk.n };
+            for (size_t i = 0; i < w.nf; i++) ad[i] = (AneDoc){ docs[i].tk.id, docs[i].tk.n, &docs[i].lp };
             pthread_mutex_lock(&g_ane_mu);
             ane_screen_docs(ad, w.nf, fl, NULL);
             pthread_mutex_unlock(&g_ane_mu);
             size_t nf = 0;
-            for (size_t i = 0; i < w.nf; i++) if (fl[i]) nf++;
+            for (size_t i = 0; i < w.nf; i++) if (fl[i] == 1) nf++;
             if (nf == 0) {
                 presub_release();
             } else if (nf == w.nf) {
@@ -3550,7 +3550,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                 Doc *fd = calloc(nf, sizeof *fd);
                 size_t *fi = malloc(nf * sizeof *fi);
                 for (size_t i = 0, k = 0; i < w.nf; i++)
-                    if (fl[i]) { fd[k] = docs[i]; fi[k++] = i; }
+                    if (fl[i] == 1) { fd[k] = docs[i]; fi[k++] = i; }
                 submit_and_wait(fd, nf);
                 for (size_t k = 0; k < nf; k++) docs[fi[k]].lp = fd[k].lp;
                 free(fd); free(fi);
@@ -3648,6 +3648,89 @@ static void par_dec_fn(void *ctx, size_t b) {
 }
 
 
+#if defined(PF_ANE)
+/* Merge slice logprobs back into parent docs[]. Zero-copy for whole-doc slices;
+ * for partial long-doc slices, fills clean unflagged regions with exact O logprobs. */
+static void merge_slice_lps(Doc *docs, const AneSlice *sl, Doc *sdocs, size_t nsl) {
+    for (size_t k = 0; k < nsl; k++) {
+        size_t d = sl[k].doc_idx, st = sl[k].tok_start, en = sl[k].tok_end;
+        size_t T = docs[d].tk.n;
+        if (st == 0 && en == T && !docs[d].lp) {
+            docs[d].lp = sdocs[k].lp;
+        } else {
+            if (!docs[d].lp) {
+                docs[d].lp = malloc(T * NC * sizeof(float));
+                for (size_t t = 0; t < T; t++) {
+                    float *p = docs[d].lp + t * NC;
+                    p[0] = 0.0f;
+                    for (int c = 1; c < NC; c++) p[c] = -30.0f;
+                }
+            }
+            if (sdocs[k].lp) {
+                memcpy(docs[d].lp + st * NC, sdocs[k].lp, (en - st) * NC * sizeof(float));
+                free(sdocs[k].lp);
+            }
+        }
+    }
+}
+
+/* Overlapped Tri-Engine Streaming Queue: ANE producer screens 65k-tok chunks
+ * concurrently while Metal GPU + CPU SME2 redact flagged slices as they arrive. */
+typedef struct AneChunk {
+    AneSlice *sl;
+    size_t nsl, ntok;
+    struct AneChunk *next;
+} AneChunk;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    Doc *docs;
+    size_t ndoc;
+    AneChunk *head, *tail;
+    int done;
+} AneStreamQ;
+
+static void *ane_stream_worker(void *arg) {
+    AneStreamQ *q = (AneStreamQ *)arg;
+    size_t d = 0;
+    while (d < q->ndoc) {
+        size_t d0 = d, ctok = 0;
+        while (d < q->ndoc && (ctok == 0 || ctok + q->docs[d].tk.n <= 65536)) {
+            ctok += q->docs[d].tk.n;
+            d++;
+        }
+        size_t n = d - d0;
+        AneDoc *ad = malloc(n * sizeof *ad);
+        for (size_t i = 0; i < n; i++) ad[i] = (AneDoc){ q->docs[d0 + i].tk.id, q->docs[d0 + i].tk.n, &q->docs[d0 + i].lp };
+        AneSlice *sl = NULL; size_t nsl = 0;
+        ane_screen_slices(ad, n, 256, &sl, &nsl);
+        free(ad);
+        if (nsl > 0) {
+            size_t ftok = 0;
+            for (size_t i = 0; i < nsl; i++) {
+                sl[i].doc_idx += d0;
+                ftok += sl[i].tok_end - sl[i].tok_start;
+            }
+            AneChunk *ch = malloc(sizeof *ch);
+            *ch = (AneChunk){ sl, nsl, ftok, NULL };
+            pthread_mutex_lock(&q->mu);
+            if (q->tail) q->tail->next = ch; else q->head = ch;
+            q->tail = ch;
+            pthread_cond_signal(&q->cv);
+            pthread_mutex_unlock(&q->mu);
+        } else {
+            free(sl);
+        }
+    }
+    pthread_mutex_lock(&q->mu);
+    q->done = 1;
+    pthread_cond_signal(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    return NULL;
+}
+#endif
+
 static uint16_t f32_to_f16(float f) {
     uint32_t x; memcpy(&x, &f, 4);
     uint32_t s = (x >> 16) & 0x8000u;
@@ -3712,7 +3795,7 @@ int main(int argc, char **argv) {
     int n_ctx = 4096, json = 0, use_argmax = 0, stats = 0, dump = 0;
     int lines = 0, batch_tok = 0, serve_port = 0, exact = 0, q8 = -1, want_metal = -1, want_hetero = -1, want_ane = -1;
     const char *file = NULL, *trim = NULL, *calib = NULL, *dump_teacher = NULL, *screen_mode = "strict";
-    float screen_thresh = -1000.0f;
+    float screen_thresh = -1000.0f, direct_margin = -1000.0f;
     char *text = NULL; size_t text_len = 0;
     for (int a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--model") && a + 1 < argc) model_dir = argv[++a];
@@ -3745,6 +3828,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "--screen")) want_ane = 1;
         else if (!strcmp(argv[a], "--screen-mode") && a + 1 < argc) screen_mode = argv[++a];
         else if (!strcmp(argv[a], "--screen-thresh") && a + 1 < argc) screen_thresh = (float)atof(argv[++a]);
+        else if (!strcmp(argv[a], "--direct-margin") && a + 1 < argc) direct_margin = (float)atof(argv[++a]);
+        else if (!strcmp(argv[a], "--no-direct-pii")) direct_margin = 999.0f;
         else if (!strcmp(argv[a], "--batch") && a + 1 < argc) batch_tok = atoi(argv[++a]);
         else if (!strcmp(argv[a], "-f") && a + 1 < argc) file = argv[++a];
         else {
@@ -3764,7 +3849,7 @@ int main(int argc, char **argv) {
     if (want_ane < 0) g_ane = !exact && !calib && !dump && !dump_teacher;
     else              g_ane = want_ane && !exact && !calib && !dump && !dump_teacher;
 #else
-    (void)want_ane; (void)screen_mode; (void)screen_thresh;
+    (void)want_ane; (void)screen_mode; (void)screen_thresh; (void)direct_margin;
     g_ane = 0;
 #endif
 #if defined(PF_METAL)
@@ -3782,11 +3867,12 @@ int main(int argc, char **argv) {
     if (q8 && calib) die("--calib needs the bf16 experts (drop --int8)");
     g_q8 = q8;
     if (trim) trim_read_mask(trim);
+    viterbi_init();
     if (serve_port) {
         if (calib) die("--calib is not supported with --serve");
         tk_load(model_dir);
 #if defined(PF_ANE)
-        if (g_ane) g_ane = ane_init(model_dir, screen_mode, screen_thresh, 0);
+        if (g_ane) g_ane = ane_init(model_dir, screen_mode, screen_thresh, direct_margin, 0);
 #endif
         if (g_metal) {
             model_load(model_dir, 1);
@@ -3870,39 +3956,130 @@ int main(int argc, char **argv) {
             for (size_t t = 0; t < docs[d].tk.n; t++) printf("%d\n", docs[d].tk.id[t]);
         return 0;
     }
-    /* Optional ANE fast-path PII screener: screens all docs at ~2.0M tok/s and routes
-     * only flagged docs to the 1.5B Metal+SME2 model (clean docs skip model load & forward!). */
-    Doc *run_list = docs;
+    /* Optional ANE fast-path PII screener with window-level selective routing (+-256 pad)
+     * and overlapped tri-engine streaming (ANE producer || Metal GPU + CPU SME2 consumer). */
     size_t run_ndoc = ndoc, run_tok = total_tok;
-    size_t *flag_idx = NULL;
-    double t1, t2;
+    double t1 = now_ms(), t2 = t1;
+    int did_stream = 0;
 #if defined(PF_ANE)
+    AneSlice *sing_sl = NULL;
+    Doc *sing_docs = NULL;
     if (g_ane) {
-        g_ane = ane_init(model_dir, screen_mode, screen_thresh, total_tok >= 1536);
-        if (g_ane) {
+        g_ane = ane_init(model_dir, screen_mode, screen_thresh, direct_margin, total_tok >= 1536);
+        if (g_ane && total_tok >= 65536 && ndoc >= 32) {
+            /* Overlapped Tri-Engine Streaming: ANE thread screens 65k-tok chunks concurrently
+             * while Metal GPU + CPU SME2 redact flagged slices as soon as they arrive! */
+            did_stream = 1;
+            AneStreamQ sq = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, docs, ndoc, NULL, NULL, 0 };
+            pthread_t ane_th;
+            pthread_create(&ane_th, NULL, ane_stream_worker, &sq);
+            int engine_ready = 0;
+            size_t tot_flag_sl = 0;
+            t1 = now_ms();
+            for (;;) {
+                pthread_mutex_lock(&sq.mu);
+                while (!sq.head && !sq.done) pthread_cond_wait(&sq.cv, &sq.mu);
+                /* Coalesce all currently queued chunks into one fat batch for peak GPU utilization */
+                AneChunk *ch_head = sq.head;
+                sq.head = sq.tail = NULL;
+                int is_done = sq.done;
+                pthread_mutex_unlock(&sq.mu);
+
+                if (ch_head) {
+                    size_t nsl = 0;
+                    for (AneChunk *c = ch_head; c; c = c->next) nsl += c->nsl;
+                    AneSlice *all_sl = malloc(nsl * sizeof *all_sl);
+                    Doc *sdocs = calloc(nsl, sizeof *sdocs);
+                    size_t pos_k = 0;
+                    for (AneChunk *c = ch_head; c; ) {
+                        AneChunk *nx = c->next;
+                        memcpy(all_sl + pos_k, c->sl, c->nsl * sizeof *all_sl);
+                        pos_k += c->nsl;
+                        free(c->sl); free(c); c = nx;
+                    }
+                    for (size_t k = 0; k < nsl; k++) {
+                        size_t d = all_sl[k].doc_idx, st = all_sl[k].tok_start, en = all_sl[k].tok_end;
+                        sdocs[k].txt = docs[d].txt; sdocs[k].len = docs[d].len;
+                        sdocs[k].tk.id = docs[d].tk.id + st;
+                        sdocs[k].tk.bs = docs[d].tk.bs + st;
+                        sdocs[k].tk.be = docs[d].tk.be + st;
+                        sdocs[k].tk.n  = en - st;
+                    }
+                    if (!engine_ready) {
+                        size_t max_doc_tok = 0;
+                        for (size_t dd = 0; dd < ndoc; dd++)
+                            if (docs[dd].tk.n > max_doc_tok) max_doc_tok = docs[dd].tk.n;
+                        int eff_cap = batch_tok < n_ctx ? n_ctx : batch_tok;
+                        int eff_rope = (int)(max_doc_tok < (size_t)n_ctx ? max_doc_tok : (size_t)n_ctx);
+                        if (g_metal) {
+                            model_load(model_dir, 0); /* lazy page-in overlaps with ANE! */
+                            if (g_has_trim) trim_apply();
+                            viterbi_init();
+                            engine_init(n_ctx, eff_cap, eff_rope);
+                            if (!g_metal) {
+                                weights_prepare(model_dir, exact, 0);
+                                engine_init(n_ctx, eff_cap, eff_rope);
+                            } else if (sme2_usable() && !exact && !calib && want_hetero != 0) {
+                                weights_prepare(model_dir, 0, 0);
+                                int cpu_cap = 8192 < n_ctx ? n_ctx : 8192;
+                                free(R.rc); free(R.rs); free(R.lp); free(R.pos); free(R.sst); free(R.sen); free(g_bids);
+                                buf_alloc(cpu_cap);
+                                rope_init(eff_rope);
+                                g_bids = malloc((size_t)cpu_cap * 4);
+                                g_hetero = 1;
+                            }
+                        } else {
+                            int will_pack = (!exact && sme2_usable()) || g_q8;
+                            model_load(model_dir, !will_pack);
+                            weights_prepare(model_dir, exact, 0);
+                            viterbi_init();
+                            engine_init(n_ctx, eff_cap, eff_rope);
+                        }
+                        engine_ready = 1;
+                        t1 = now_ms();
+                    }
+                    run_docs(sdocs, nsl, n_ctx);
+                    merge_slice_lps(docs, all_sl, sdocs, nsl);
+                    tot_flag_sl += nsl;
+                    free(sdocs); free(all_sl);
+                }
+                if (is_done) break;
+            }
+            pthread_join(ane_th, NULL);
+            t2 = now_ms();
+            run_ndoc = tot_flag_sl;
+            pthread_mutex_destroy(&sq.mu);
+            pthread_cond_destroy(&sq.cv);
+        } else if (g_ane) {
             AneDoc *ad = malloc(ndoc * sizeof *ad);
-            uint8_t *fl = malloc(ndoc);
-            for (size_t d = 0; d < ndoc; d++) ad[d] = (AneDoc){ docs[d].tk.id, docs[d].tk.n };
-            ane_screen_docs(ad, ndoc, fl, NULL);
-            size_t nf = 0, ftok = 0;
-            for (size_t d = 0; d < ndoc; d++) if (fl[d]) { nf++; ftok += docs[d].tk.n; }
-            if (nf < ndoc) {
-                run_ndoc = nf;
-                run_tok = ftok;
-                if (nf > 0) {
-                    run_list = calloc(nf, sizeof *run_list);
-                    flag_idx = malloc(nf * sizeof *flag_idx);
-                    for (size_t d = 0, k = 0; d < ndoc; d++)
-                        if (fl[d]) { run_list[k] = docs[d]; flag_idx[k++] = d; }
+            for (size_t d = 0; d < ndoc; d++) ad[d] = (AneDoc){ docs[d].tk.id, docs[d].tk.n, &docs[d].lp };
+            size_t nsl = 0;
+            ane_screen_slices(ad, ndoc, 256, &sing_sl, &nsl);
+            free(ad);
+            run_ndoc = nsl;
+            run_tok = 0;
+            for (size_t k = 0; k < nsl; k++) run_tok += sing_sl[k].tok_end - sing_sl[k].tok_start;
+            if (nsl > 0) {
+                sing_docs = calloc(nsl, sizeof *sing_docs);
+                for (size_t k = 0; k < nsl; k++) {
+                    size_t d = sing_sl[k].doc_idx, st = sing_sl[k].tok_start, en = sing_sl[k].tok_end;
+                    sing_docs[k].txt = docs[d].txt; sing_docs[k].len = docs[d].len;
+                    sing_docs[k].tk.id = docs[d].tk.id + st;
+                    sing_docs[k].tk.bs = docs[d].tk.bs + st;
+                    sing_docs[k].tk.be = docs[d].tk.be + st;
+                    sing_docs[k].tk.n  = en - st;
                 }
             }
-            free(ad); free(fl);
         }
     }
 #endif
-    if (run_ndoc == 0) {
+    if (!did_stream && run_ndoc == 0) {
         t1 = t2 = now_ms();
-    } else {
+    } else if (!did_stream) {
+        Doc *run_list = docs;
+#if defined(PF_ANE)
+        if (sing_docs) run_list = sing_docs;
+#endif
         /* Auto-route short CLI inputs (< 512 tok) to cached CPU SME2 (~58 ms vs GPU cold page-faults)
          * unless --metal was explicitly requested. */
         if (g_metal && want_metal < 0 && run_tok < 512) g_metal = 0;
@@ -3924,8 +4101,6 @@ int main(int argc, char **argv) {
                 engine_init(n_ctx, eff_cap, eff_rope);
             } else if (sme2_usable() && !exact && !calib &&
                        (want_hetero == 1 || (want_hetero < 0 && run_tok >= 32768))) {
-                /* Heterogeneous Metal GPU + CPU SME2: mmap cached SME2 weights lazily (eager=0)
-                 * so CPU pages in concurrently while Metal GPU executes batch 0 (zero startup penalty). */
                 weights_prepare(model_dir, 0, 0);
                 int cpu_cap = 8192 < n_ctx ? n_ctx : 8192;
                 free(R.rc); free(R.rs); free(R.lp); free(R.pos); free(R.sst); free(R.sen); free(g_bids);
@@ -3945,10 +4120,12 @@ int main(int argc, char **argv) {
         t1 = now_ms();
         run_docs(run_list, run_ndoc, n_ctx);
         t2 = now_ms();
-        if (flag_idx) {
-            for (size_t k = 0; k < run_ndoc; k++) docs[flag_idx[k]].lp = run_list[k].lp;
-            free(run_list); free(flag_idx);
+#if defined(PF_ANE)
+        if (sing_docs) {
+            merge_slice_lps(docs, sing_sl, sing_docs, run_ndoc);
+            free(sing_docs); free(sing_sl);
         }
+#endif
     }
     if (calib) calib_write(calib, total_tok);
 

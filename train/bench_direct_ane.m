@@ -184,12 +184,20 @@ static void bench_direct(const char *mlmodelc_dir, int B, int iters) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     if (!dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW | RTLD_GLOBAL)) {
         printf("dlopen ANE failed: %s\n", dlerror());
         return 1;
     }
-    bench_direct("train/checkpoints/ane_arch_bench/masked_hybrid_b1.mlmodelc", 1, 300);
-    bench_direct("train/checkpoints/ane_arch_bench/masked_hybrid_b16.mlmodelc", 16, 100);
+    if (argc >= 3) {
+        for (int i = 1; i + 1 < argc; i += 2) {
+            int B = atoi(argv[i + 1]);
+            int iters = (B <= 1) ? 300 : 100;
+            bench_direct(argv[i], B, iters);
+        }
+    } else {
+        bench_direct("model/pf_screener_b1.mlmodelc", 1, 300);
+        bench_direct("model/pf_screener_b16.mlmodelc", 16, 100);
+    }
     return 0;
 }
