@@ -14,14 +14,15 @@ tok/req)** unless noted.
 | Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.97%` F1)** | `./pf --screen-mode fast` (`99.92%` F1) | `./pf --screen-mode turbo` (`99.80%` F1) |
 |---|---:|---:|---:|---:|---:|
 | **HTTP `C=1` clean** | `17.56 ms` | `7.58 ms` | **`0.66 ms` (`26.6×`)** | **`0.64 ms` (`27.4×`)** | **`0.64 ms` (`27.4×`)** |
-| **HTTP `C=32` clean (uncached)** | `34k tok/s` (`483 req/s`, `65.5 ms`) | `66k tok/s` (`927 req/s`, `34.3 ms`) | **`162k tok/s` (`2,290 req/s`, `3.3 ms`)** | **`182k tok/s` (`2,562 req/s`, `3.6 ms`)** | **`209k tok/s` (`2,949 req/s`, `3.2 ms`)** |
-| **HTTP `C=32` 10%-PII (uncached)** | `32k tok/s` (`452 req/s`, `68.2 ms`) | `67k tok/s` (`936 req/s`, `33.6 ms`) | **`130k tok/s` (`1,819 req/s`, `3.7 ms`)** | **`146k tok/s` (`2,047 req/s`, `3.5 ms`)** | **`162k tok/s` (`2,272 req/s`, `3.6 ms`)** |
-| **HTTP `C=32` `/v1/decisions` (`ane`)** | `32k tok/s` (`452 req/s`, `68.2 ms`) | `63k tok/s` (`881 req/s`, `35.8 ms`) | **`245k tok/s` (`3,406 req/s`, `9.4 ms`)** | **`288k tok/s` (`4,012 req/s`, `6.5 ms`)** | **`251k tok/s` (`3,490 req/s`, `9.6 ms`)** |
+| **HTTP `C=32` clean (uncached)** | `34.2k tok/s` (`483 req/s`, `65.5 ms`) | `65.7k tok/s` (`927 req/s`, `34.3 ms`) | **`162.3k tok/s` (`2,290 req/s`, `3.3 ms`)** | **`181.5k tok/s` (`2,562 req/s`, `3.6 ms`)** | **`209.0k tok/s` (`2,949 req/s`, `3.2 ms`)** |
+| **HTTP `C=32` 10%-PII (uncached)** | `32.2k tok/s` (`452 req/s`, `68.2 ms`) | `66.8k tok/s` (`936 req/s`, `33.6 ms`) | **`129.7k tok/s` (`1,819 req/s`, `3.7 ms`)** | **`146.0k tok/s` (`2,047 req/s`, `3.5 ms`)** | **`162.0k tok/s` (`2,272 req/s`, `3.6 ms`)** |
 | **HTTP `C=32` 5-turn chat (`SegCache`)** | `41.2k tok/s` (`271 req/s`, `118.5 ms`) | `141.3k tok/s` (`928 req/s`, `34.1 ms`) | **`284.4k tok/s` (`1,867 req/s`, `4.0 ms`)** | **`318.7k tok/s` (`2,092 req/s`, `3.6 ms`)** | **`362.5k tok/s` (`2,380 req/s`, `3.3 ms`)** |
-| **CLI 0% PII (2k docs, 141k tok)** | `38.5k tok/s` (`3.67 s`) | `77.2k tok/s` (`1.83 s`) | **`141.6k tok/s` (`1.00 s`, `3.7×`)** | **`132.9k tok/s` (`1.06 s`, `3.5×`)** | **`153.2k tok/s` (`0.92 s`, `4.0×`)** |
-| **CLI 10% PII (2k docs, 144k tok)** | `35.7k tok/s` (`4.04 s`) | `78.1k tok/s` (`1.85 s`) | **`128.7k tok/s` (`1.12 s`, `3.6×`)** | **`145.1k tok/s` (`0.99 s`, `4.1×`)** | **`146.6k tok/s` (`0.98 s`, `4.1×`)** |
-| **CLI 50% PII (2k docs, 156k tok)** | `39.1k tok/s` (`3.99 s`) | `84.3k tok/s` (`1.85 s`) | **`101.7k tok/s` (`1.54 s`, `2.6×`)** | **`89.4k tok/s` (`1.75 s`, `2.3×`)** | **`99.1k tok/s` (`1.58 s`, `2.5×`)** |
-| **Unseen Real Clean (815k tok)** | `41.3k tok/s` (`19.74 s`) | `83.9k tok/s` (`9.72 s`) | **`211.9k tok/s` (`3.85 s`, `5.1×`)** | **`255.3k tok/s` (`3.19 s`, `6.2×`)** | **`273.4k tok/s` (`2.98 s`, `6.6×`)** |
+| **CLI 0% PII (2k docs, 141k tok)** | `38.5k tok/s` (`3.67 s`) | `77.2k tok/s` (`1.83 s`) | **`144.2k tok/s` (`0.98 s`, `3.7×`)** | **`158.2k tok/s` (`0.89 s`, `4.1×`)** | **`164.1k tok/s` (`0.86 s`, `4.3×`)** |
+| **CLI 10% PII (2k docs, 144k tok)** | `35.7k tok/s` (`4.04 s`) | `78.1k tok/s` (`1.85 s`) | **`129.8k tok/s` (`1.11 s`, `3.6×`)** | **`143.1k tok/s` (`1.01 s`, `4.0×`)** | **`146.3k tok/s` (`0.98 s`, `4.1×`)** |
+| **CLI Unseen 55% PII (8.2k docs, 1.39M tok)** | `41.3k tok/s` (`33.52 s`) | `101.8k tok/s` (`13.61 s`) | **`146.9k tok/s` (`9.44 s`, `3.6×`)** | **`157.7k tok/s` (`8.79 s`, `3.8×`)** | **`167.5k tok/s` (`8.28 s`, `4.1×`)** |
+| **CLI Unseen Clean (3.7k docs, 815k tok)** | `41.3k tok/s` (`19.74 s`) | `83.9k tok/s` (`9.72 s`) | **`211.9k tok/s` (`3.85 s`, `5.1×`)** | **`255.3k tok/s` (`3.19 s`, `6.2×`)** | **`273.4k tok/s` (`2.98 s`, `6.6×`)** |
+
+- **Decision-only fast path (`POST /v1/decisions`, `tier="decision_only"`, 100% ANE / 0 GPU):** **`~260–288k tok/s` (`~3,600–4,012 req/s` uncached, `p50 6.5–9.4 ms`)** at `C=32` on 10%-PII traffic (identical across screening modes since all requests stay on ANE).
 
 - **Direct ANE single-doc PII:** `"Call Maya Chen at +1 (415) 555-0124 or maya@example.com"` resolves 100% on ANE in **`0.5 ms`** (`0.80 ms` HTTP `C=1`, `17 ms` warm CLI wall time, `0` GPU/CPU MoE forwards).
 - **Direct `_ANEClient` raw throughput:** `B=1` `0.39 ms` (`655k tok/s`), `B=16` `6.11 ms` (`670k tok/s`). Double-buffered `IOSurface` pipelining reduces exposed CPU `prep` on 815k tokens from `110.8 ms` to `3–5 ms`.
