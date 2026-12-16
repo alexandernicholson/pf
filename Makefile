@@ -34,7 +34,10 @@ pf_proxy.o: pf_proxy.m pf_proxy.h
 unicode_tables.h: gen_unicode.py
 	python3 gen_unicode.py $@
 
+setup:
+	./scripts/setup.sh
+
 clean:
 	rm -f pf pf_metal.o pf_ane.o pf_proxy.o
 
-.PHONY: clean
+.PHONY: clean setup
