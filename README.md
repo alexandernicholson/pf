@@ -90,16 +90,22 @@ bundled PyTorch `opf` (~244 tok/s, ~2 docs/s). See
 
 ```sh
 make
-mkdir -p model && cd model
-curl -LO https://huggingface.co/openai/privacy-filter/resolve/main/original/config.json
-curl -LO https://huggingface.co/openai/privacy-filter/resolve/main/original/model.safetensors
+mkdir -p model
+
+# Base 1.5B teacher checkpoint + o200k_base tokenizer (openai/privacy-filter)
+curl -L https://huggingface.co/openai/privacy-filter/resolve/main/original/config.json -o model/config.json
+curl -L https://huggingface.co/openai/privacy-filter/resolve/main/original/model.safetensors -o model/model.safetensors
 python3 -c "import tiktoken,base64; e=tiktoken.get_encoding('o200k_base'); \
-  open('o200k_base.tiktoken','wb').writelines(base64.b64encode(t)+b' '+str(r).encode()+b'\n' \
+  open('model/o200k_base.tiktoken','wb').writelines(base64.b64encode(t)+b' '+str(r).encode()+b'\n' \
   for t,r in sorted(e._mergeable_ranks.items(),key=lambda kv:kv[1]))"
+
+# Prebuilt v3.5 ANE Engram-34+FoK cascade weights (~172 MiB, auto-detected on Apple Silicon)
+hf download ctrltokyo/privacy-filter-ane-engram --local-dir model --exclude README.md
 ```
 
-*(Optional ANE cascade assets in `model/pf_screener_*` are auto-detected at
-startup; see [docs/training.md](docs/training.md) to build them.)*
+*(Hosted at [ctrltokyo/privacy-filter-ane-engram](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram);
+`pf` works without it on non-ANE / Linux hosts, or see
+[docs/training.md](docs/training.md) to train your own.)*
 
 ### 2. Run the HTTP/1.1 Redaction Server
 

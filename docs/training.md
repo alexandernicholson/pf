@@ -1,8 +1,15 @@
 # Training the ANE `v3.5` Engram-34 + Decoupled FoK Cascade
 
-Offline distillation runs on PyTorch MPS + `coremltools` inside a git-ignored
-`train/.venv` (the C/Obj-C `pf` runtime has zero Python or CoreML runtime
-dependencies).
+Prebuilt weights are available on Hugging Face at
+[`ctrltokyo/privacy-filter-ane-engram`](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram):
+
+```sh
+hf download ctrltokyo/privacy-filter-ane-engram --local-dir model --exclude README.md
+```
+
+To reproduce or retrain from scratch on your own domain, offline distillation
+runs on PyTorch MPS + `coremltools` inside a git-ignored `train/.venv` (the
+C/Obj-C `pf` runtime has zero Python or CoreML runtime dependencies).
 
 ## Environment Setup
 
