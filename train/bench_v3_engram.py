@@ -13,7 +13,7 @@ from screener_v2 import RMSNorm4D, SwiGLU4D, LocalConvBlock, ALiBiAttnBlock, W_W
 
 COREMLC = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/coremlcompiler"
 OUT_DIR = "train/checkpoints/v3_arch_bench"
-BENCH_BIN = "train/checkpoints/bench_direct_ane"
+BENCH_BIN = os.environ.get("PF_BENCH_DIRECT_ANE", "train/checkpoints/bench_direct_ane")
 
 
 class EngramScalarGate(nn.Module):
