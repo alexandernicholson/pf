@@ -27,6 +27,8 @@
 #include <netinet/tcp.h>
 #include <sys/uio.h>
 #include <signal.h>
+#include <poll.h>
+#include <errno.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -105,14 +107,15 @@
 #define KW     (AT_DB + 2 * BAND) /* widest union key window of one attention sub-block */
 #define Q8_FIRST 2   /* --int8 quantizes the experts of layers >= this (see q8_pack) */
 
-static float g_skip_beta = 0.0f;   /* --skip-beta: dynamic expert skipping */
+static float g_skip_beta = 0.0f;   /* --skip-beta (>0) or --case-beta (<0): expert skipping */
+static int   g_slice_pad = 256;    /* --slice-pad: ±token padding around ANE-flagged windows */
+static int   g_seg_cache = 0;      /* --seg-cache / --no-seg-cache: exact inter-cascade cache */
 static int   g_ff = FF;            /* expert intermediate width; < FF after --trim */
 static double (*g_calib)[NE][FF];  /* --calib: per-neuron sum of gate * |swiglu out| */
 static int    g_q8;                /* int8 expert weights and activations (layers >= Q8_FIRST) */
 static int    g_metal;             /* 1 when running on custom Metal GPU backend */
 static int    g_hetero;            /* 1 when running Metal GPU + CPU SME2 concurrently */
 static int    g_ane;               /* 1 when ANE fast-path PII screener is active */
-static pthread_mutex_t g_ane_mu = PTHREAD_MUTEX_INITIALIZER;
 static int    g_no_cache;          /* --no-cache / PF_NO_CACHE=1 */
 static uint64_t g_trim_hash;       /* FNV1a hash of --trim mask bits (0 if untrimmed) */
 static uint8_t  g_trim_bits[NL * NE * FF / 8];
@@ -2783,13 +2786,9 @@ static void print_placeholder(int cat) {
 }
 
 /* labels -> final render-ready spans for one document */
-static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
-                        const float *lp, int use_argmax, Span *sp) {
-    if (tk->n == 0 || !lp) return 0;
-    uint8_t s_lab[512];
-    uint8_t *lab = tk->n <= 512 ? s_lab : malloc(tk->n);
-    if (use_argmax) argmax_labels(lp, (int)tk->n, lab);
-    else            viterbi(lp, (int)tk->n, lab);
+static size_t doc_spans_from_labels(const char *text, size_t text_len, const TokBuf *tk,
+                                    const uint8_t *lab, Span *sp) {
+    if (tk->n == 0 || !lab) return 0;
     size_t ns = labels_to_spans(lab, tk, sp);
     for (size_t i = 0; i < ns; i++) {
         snap_utf8((const uint8_t *)text, text_len, &sp[i]);
@@ -2797,8 +2796,19 @@ static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
     }
     size_t w = 0;
     for (size_t i = 0; i < ns; i++) if (sp[i].be > sp[i].bs) sp[w++] = sp[i];
-    if (tk->n > 512) free(lab);
     return select_spans(sp, w);
+}
+
+static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
+                        const float *lp, int use_argmax, Span *sp) {
+    if (tk->n == 0 || !lp) return 0;
+    uint8_t s_lab[512];
+    uint8_t *lab = tk->n <= 512 ? s_lab : malloc(tk->n);
+    if (use_argmax) argmax_labels(lp, (int)tk->n, lab);
+    else            viterbi(lp, (int)tk->n, lab);
+    size_t ns = doc_spans_from_labels(text, text_len, tk, lab, sp);
+    if (tk->n > 512) free(lab);
+    return ns;
 }
 
 /* growable byte buffer */
@@ -2860,11 +2870,8 @@ static void format_doc_sb(SB *o, const char *text, size_t text_len,
     }
 }
 
-/* masked text for one document into a buffer */
-static void mask_doc_sb(const char *text, size_t text_len, const TokBuf *tk,
-                        const float *lp, int use_argmax, SB *out) {
-    Span *sp = malloc((tk->n + 1) * sizeof *sp);
-    size_t ns = doc_spans(text, text_len, tk, lp, use_argmax, sp);
+/* masked text for one document from precomputed spans */
+static void mask_doc_spans_sb(const char *text, size_t text_len, const Span *sp, size_t ns, SB *out) {
     size_t pos = 0;
     for (size_t i = 0; i < ns; i++) {
         sb_put(out, text + pos, sp[i].bs - pos);
@@ -2874,7 +2881,112 @@ static void mask_doc_sb(const char *text, size_t text_len, const TokBuf *tk,
         pos = sp[i].be;
     }
     sb_put(out, text + pos, text_len - pos);
-    free(sp);
+}
+
+/* ------------------------------------------- Exact 128-bit Inter-Cascade SegCache */
+#define SEG_CACHE_SETS  1024u
+#define SEG_CACHE_WAYS  4u
+#define SEG_CACHE_MAX_T 2048u
+
+typedef struct {
+    uint64_t h1, h2;
+    uint32_t n;
+    uint8_t  valid, all_o, has_scores;
+    float    cat_scores[NCAT];
+    int32_t *ids;
+    uint8_t *tags;
+} SegSlot;
+
+static SegSlot  g_sc[SEG_CACHE_SETS * SEG_CACHE_WAYS];
+static uint8_t  g_sc_rr[SEG_CACHE_SETS];
+static uint64_t g_sc_hits, g_sc_misses;
+static pthread_mutex_t g_sc_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void seg_hash128(const int32_t *ids, size_t n, uint64_t *o1, uint64_t *o2) {
+    uint64_t h1 = 0xcbf29ce484222325ULL ^ (uint64_t)n;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)n * 0xbf58476d1ce4e5b9ULL);
+    for (size_t i = 0; i < n; i++) {
+        uint64_t v = (uint32_t)ids[i];
+        h1 ^= v;
+        h1 *= 0x100000001b3ULL;
+        h2 = (h2 ^ (v + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2))) * 0x94d049bb133111ebULL;
+    }
+    h1 ^= h1 >> 33; h1 *= 0xff51afd7ed558ccdULL; h1 ^= h1 >> 33;
+    h2 ^= h2 >> 30; h2 *= 0xbf58476d1ce4e5b9ULL; h2 ^= h2 >> 27;
+    *o1 = h1; *o2 = h2;
+}
+
+/* Returns 1 on exact token-ID hit; sets *out_all_o (if 0, copies n tags into out_tags). */
+static int seg_cache_get(const int32_t *ids, size_t n, uint8_t *out_tags, int *out_all_o, float *out_scores) {
+    if (!g_seg_cache || n == 0 || n > SEG_CACHE_MAX_T) return 0;
+    uint64_t h1, h2;
+    seg_hash128(ids, n, &h1, &h2);
+    size_t set = (size_t)(h1 & (SEG_CACHE_SETS - 1u));
+    pthread_mutex_lock(&g_sc_mu);
+    SegSlot *base = g_sc + set * SEG_CACHE_WAYS;
+    for (size_t w = 0; w < SEG_CACHE_WAYS; w++) {
+        SegSlot *s = &base[w];
+        if (s->valid && s->n == (uint32_t)n && s->h1 == h1 && s->h2 == h2 &&
+            memcmp(s->ids, ids, n * sizeof(int32_t)) == 0) {
+            *out_all_o = s->all_o;
+            if (!s->all_o && out_tags) memcpy(out_tags, s->tags, n);
+            if (out_scores) {
+                if (s->has_scores) memcpy(out_scores, s->cat_scores, sizeof s->cat_scores);
+                else memset(out_scores, 0, sizeof s->cat_scores);
+            }
+            g_sc_hits++;
+            pthread_mutex_unlock(&g_sc_mu);
+            return 1;
+        }
+    }
+    g_sc_misses++;
+    pthread_mutex_unlock(&g_sc_mu);
+    return 0;
+}
+
+static void seg_cache_put(const int32_t *ids, size_t n, const uint8_t *tags, int all_o, const float *scores) {
+    if (!g_seg_cache || n == 0 || n > SEG_CACHE_MAX_T) return;
+    uint64_t h1, h2;
+    seg_hash128(ids, n, &h1, &h2);
+    size_t set = (size_t)(h1 & (SEG_CACHE_SETS - 1u));
+    pthread_mutex_lock(&g_sc_mu);
+    SegSlot *base = g_sc + set * SEG_CACHE_WAYS;
+    SegSlot *dst = NULL;
+    for (size_t w = 0; w < SEG_CACHE_WAYS; w++) {
+        if (base[w].valid && base[w].n == (uint32_t)n && base[w].h1 == h1 && base[w].h2 == h2 &&
+            memcmp(base[w].ids, ids, n * sizeof(int32_t)) == 0) {
+            dst = &base[w];
+            break;
+        }
+        if (!base[w].valid && !dst) dst = &base[w];
+    }
+    if (!dst) {
+        size_t w = g_sc_rr[set]++ & (SEG_CACHE_WAYS - 1u);
+        dst = &base[w];
+    }
+    if (!dst->valid || dst->n != (uint32_t)n) {
+        free(dst->ids);
+        dst->ids = malloc(n * sizeof(int32_t));
+    }
+    memcpy(dst->ids, ids, n * sizeof(int32_t));
+    free(dst->tags);
+    dst->tags = NULL;
+    if (!all_o) {
+        dst->tags = malloc(n);
+        memcpy(dst->tags, tags, n);
+    }
+    if (scores) {
+        memcpy(dst->cat_scores, scores, sizeof dst->cat_scores);
+        dst->has_scores = 1;
+    } else {
+        memset(dst->cat_scores, 0, sizeof dst->cat_scores);
+        dst->has_scores = (uint8_t)(all_o ? 1 : 0);
+    }
+    dst->h1 = h1; dst->h2 = h2;
+    dst->n = (uint32_t)n;
+    dst->all_o = (uint8_t)all_o;
+    dst->valid = 1;
+    pthread_mutex_unlock(&g_sc_mu);
 }
 
 /* decode one document's logprobs and print masked text / JSON */
@@ -3323,31 +3435,191 @@ static void jw_value(JW *w) {
  * An adapter is a route plus the JSON paths whose string values carry user
  * text. The server depends only on this interface; adding a format is one
  * table row. The response is the request payload with those values masked. */
-typedef struct { const char *route; const char *const *pats; } Adapter;
-static const char *const PAT_PLAIN[]  = {"text", "texts.*", NULL};
-static const char *const PAT_OPENAI[] = {"messages.*.content", "messages.*.content.*.text", NULL};
+typedef struct { const char *route; const char *const *pats; int mode; } Adapter;
+/* mode: 0 = redact splice, 1 = OpenAI /v1/moderations, 2 = /v1/decisions */
+static const char *const PAT_PLAIN[]    = {"text", "texts.*", NULL};
+static const char *const PAT_OPENAI[]   = {"messages.*.content", "messages.*.content.*.text", NULL};
 static const char *const PAT_ANTHROPIC[] =
     {"system", "system.*.text", "messages.*.content", "messages.*.content.*.text", NULL};
+static const char *const PAT_DECISION[] = {"input", "input.*", "input.*.text", NULL};
 static const Adapter ADAPTERS[] = {
-    {"/redact",           PAT_PLAIN},
-    {"/redact/openai",    PAT_OPENAI},
-    {"/redact/anthropic", PAT_ANTHROPIC},
+    {"/redact",           PAT_PLAIN,     0},
+    {"/redact/openai",    PAT_OPENAI,    0},
+    {"/redact/anthropic", PAT_ANTHROPIC, 0},
+    {"/v1/moderations",   PAT_DECISION,  1},
+    {"/v1/decisions",     PAT_DECISION,  2},
 };
 
-/* ---------------------------------------------------- cross-request batcher
- * Connection threads tokenize and enqueue jobs; one batcher thread drains the
- * queue using adaptive linger (dispatches immediately when idle and no peer is
- * mid-read, when queued tokens reach --dispatch-tok, or after --linger-gap us). */
-typedef struct Job { Doc *docs; size_t ndoc, ntok; int done; pthread_cond_t cv; struct Job *next; } Job;
+/* Non-blocking client disconnect / deadline check (pipeline-safe via MSG_PEEK).
+ * Returns 0 = active, 1 = client disconnected (cancelled), 2 = deadline exceeded. */
+static int job_aborted(int fd, double deadline_ms) {
+    if (deadline_ms > 0.0 && now_ms() >= deadline_ms) return 2;
+    if (fd < 0) return 0;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLHUP | POLLERR };
+    int r = poll(&pfd, 1, 0);
+    if (r <= 0) return 0;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+    if (pfd.revents & POLLIN) {
+        char c;
+        ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) return 1;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------- cross-request batchers
+ * 1) ANE micro-batcher: packs concurrent HTTP docs into B=16 ANE direct calls
+ *    (0 us linger at C=1; adaptive <=600 us linger under concurrency).
+ * 2) Metal/CPU MoE batcher: packs flagged docs into large GPU forwards.
+ * Both evict disconnected or past-deadline requests before touching ANE/GPU. */
+typedef struct Job {
+    Doc *docs; size_t ndoc, ntok;
+    int fd; double deadline_ms;
+    int done, status; /* status: 0=ok, 1=cancelled, 2=timed_out */
+    pthread_cond_t cv;
+    struct Job *next;
+} Job;
 static pthread_mutex_t bq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  bq_new  = PTHREAD_COND_INITIALIZER;
 static Job *bq_head, *bq_tail;
 static size_t bq_tok;
 static int bq_presub;
 static int g_nctx_srv, g_argmax_srv, g_linger_us = 8000, g_linger_fixed, g_gap_us = 1000;
+static int g_ane_linger_us = 600, g_ane_gap_us = 150;
 static long g_dispatch_tok;
 static __thread int t_presub;
-static struct { double fwd_ms, wait_ms; size_t fwd, jobs, docs, tok; } bq_st;
+static struct {
+    double fwd_ms, wait_ms, ane_ms;
+    size_t fwd, jobs, docs, tok;
+    size_t ane_batches, ane_docs, cancelled, timed_out, decisions;
+} bq_st;
+static uint64_t g_dec_seq;
+
+#if defined(PF_ANE)
+typedef struct AneJob {
+    AneDoc *ad; size_t ndoc, ntok;
+    uint8_t *fl; float *scores; float *cat_scores;
+    int fd; double deadline_ms;
+    int done, status;
+    pthread_cond_t cv;
+    struct AneJob *next;
+} AneJob;
+static pthread_cond_t aq_new = PTHREAD_COND_INITIALIZER;
+static AneJob *aq_head, *aq_tail;
+static size_t aq_tok;
+static int aq_queued;
+
+static void *ane_batcher_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&bq_mu);
+        while (!aq_head) pthread_cond_wait(&aq_new, &bq_mu);
+        double tw = now_ms();
+        if (g_ane_linger_us > 0) {
+            double t_end = tw + g_ane_linger_us / 1e3, t_last = tw;
+            AneJob *seen = aq_tail;
+            /* Linger only while peer connections are still mid-read/tokenize (bq_presub > aq_queued)
+             * and queued tokens haven't filled a full B=16 ANE slot (4096 tok). */
+            while (aq_tok < 4096 && bq_presub > aq_queued) {
+                double t = now_ms();
+                if (aq_tail != seen) { seen = aq_tail; t_last = t; }
+                double dl = t_end;
+                if (g_ane_gap_us > 0 && t_last + g_ane_gap_us / 1e3 < dl) dl = t_last + g_ane_gap_us / 1e3;
+                if (t >= dl) break;
+                struct timespec ts = { (time_t)(dl / 1e3), (long)(fmod(dl, 1e3) * 1e6) };
+                pthread_cond_timedwait(&aq_new, &bq_mu, &ts);
+            }
+        }
+        /* Drain up to 4096 tokens (or at least 1 job) */
+        AneJob *jobs = aq_head, *last = aq_head;
+        size_t tok = last->ntok; int nj = 1;
+        while (last->next && tok + last->next->ntok <= 4096) {
+            last = last->next; tok += last->ntok; nj++;
+        }
+        aq_head = last->next;
+        if (!aq_head) aq_tail = NULL;
+        last->next = NULL;
+        aq_tok -= tok;
+        aq_queued -= nj;
+        pthread_mutex_unlock(&bq_mu);
+
+        /* Pre-ANE cooperative cancellation & deadline eviction */
+        AneJob *live_h = NULL, *live_t = NULL;
+        size_t total = 0, n_canc = 0, n_to = 0;
+        int want_cat = 0;
+        for (AneJob *j = jobs, *nx; j; j = nx) {
+            nx = j->next; j->next = NULL;
+            int ab = job_aborted(j->fd, j->deadline_ms);
+            if (ab) {
+                pthread_mutex_lock(&bq_mu);
+                j->status = ab; j->done = 1;
+                if (ab == 1) n_canc++; else n_to++;
+                pthread_cond_signal(&j->cv);
+                pthread_mutex_unlock(&bq_mu);
+            } else {
+                if (live_t) live_t->next = j; else live_h = j;
+                live_t = j;
+                total += j->ndoc;
+                if (j->cat_scores) want_cat = 1;
+            }
+        }
+        if (n_canc || n_to) {
+            pthread_mutex_lock(&bq_mu);
+            bq_st.cancelled += n_canc; bq_st.timed_out += n_to;
+            pthread_mutex_unlock(&bq_mu);
+        }
+        if (!live_h) continue;
+
+        AneDoc  *all_ad = malloc((total ? total : 1) * sizeof *all_ad);
+        uint8_t *all_fl = malloc(total ? total : 1);
+        float   *all_sc = malloc((total ? total : 1) * sizeof(float));
+        float   *all_cs = want_cat ? malloc((total ? total : 1) * NCAT * sizeof(float)) : NULL;
+        size_t k = 0;
+        for (AneJob *j = live_h; j; j = j->next)
+            for (size_t d = 0; d < j->ndoc; d++) all_ad[k++] = j->ad[d];
+
+        double ta = now_ms();
+        ane_screen_docs_ex(all_ad, total, all_fl, all_sc, all_cs);
+        double dt = now_ms() - ta;
+
+        k = 0;
+        pthread_mutex_lock(&bq_mu);
+        for (AneJob *j = live_h, *nx; j; j = nx) {
+            nx = j->next;
+            for (size_t d = 0; d < j->ndoc; d++, k++) {
+                j->fl[d] = all_fl[k];
+                if (j->scores) j->scores[d] = all_sc[k];
+                if (j->cat_scores && all_cs)
+                    memcpy(j->cat_scores + d * NCAT, all_cs + k * NCAT, NCAT * sizeof(float));
+            }
+            j->status = 0; j->done = 1;
+            pthread_cond_signal(&j->cv);
+        }
+        bq_st.ane_batches++; bq_st.ane_docs += total; bq_st.ane_ms += dt;
+        pthread_mutex_unlock(&bq_mu);
+        free(all_ad); free(all_fl); free(all_sc); free(all_cs);
+    }
+    return NULL;
+}
+
+static int ane_submit_and_wait(AneDoc *ad, size_t ndoc, uint8_t *fl, float *scores,
+                               float *cat_scores, int fd, double deadline_ms) {
+    AneJob job = { ad, ndoc, 0, fl, scores, cat_scores, fd, deadline_ms, 0, 0,
+                   PTHREAD_COND_INITIALIZER, NULL };
+    for (size_t d = 0; d < ndoc; d++) job.ntok += ad[d].n;
+    pthread_mutex_lock(&bq_mu);
+    if (aq_tail) aq_tail->next = &job; else aq_head = &job;
+    aq_tail = &job;
+    aq_tok += job.ntok;
+    aq_queued++;
+    pthread_cond_signal(&aq_new);
+    while (!job.done) pthread_cond_wait(&job.cv, &bq_mu);
+    int st = job.status;
+    pthread_mutex_unlock(&bq_mu);
+    pthread_cond_destroy(&job.cv);
+    return st;
+}
+#endif
 
 static void *batcher_main(void *arg) {
     (void)arg;
@@ -3386,32 +3658,56 @@ static void *batcher_main(void *arg) {
         last->next = NULL;
         bq_tok -= tok;
         pthread_mutex_unlock(&bq_mu);
-        size_t total = 0, njob = 0;
-        for (Job *j = jobs; j; j = j->next) { total += j->ndoc; njob++; }
+
+        /* Pre-GPU cooperative cancellation & deadline eviction */
+        Job *live_h = NULL, *live_t = NULL;
+        size_t total = 0, njob = 0, live_tok = 0, n_canc = 0, n_to = 0;
+        for (Job *j = jobs, *nx; j; j = nx) {
+            nx = j->next; j->next = NULL;
+            int ab = job_aborted(j->fd, j->deadline_ms);
+            if (ab) {
+                pthread_mutex_lock(&bq_mu);
+                j->status = ab; j->done = 1;
+                if (ab == 1) n_canc++; else n_to++;
+                pthread_cond_signal(&j->cv);
+                pthread_mutex_unlock(&bq_mu);
+            } else {
+                if (live_t) live_t->next = j; else live_h = j;
+                live_t = j;
+                total += j->ndoc; live_tok += j->ntok; njob++;
+            }
+        }
+        if (n_canc || n_to) {
+            pthread_mutex_lock(&bq_mu);
+            bq_st.cancelled += n_canc; bq_st.timed_out += n_to;
+            pthread_mutex_unlock(&bq_mu);
+        }
+        if (!live_h) continue;
+
         Doc *all = malloc((total ? total : 1) * sizeof *all);
         size_t k = 0;
-        for (Job *j = jobs; j; j = j->next)
+        for (Job *j = live_h; j; j = j->next)
             for (size_t d = 0; d < j->ndoc; d++) all[k++] = j->docs[d];
         double tf = now_ms();
         run_docs(all, total, g_nctx_srv);
         double tr = now_ms() - tf;
         k = 0;
         pthread_mutex_lock(&bq_mu);
-        for (Job *j = jobs, *nx; j; j = nx) {
+        for (Job *j = live_h, *nx; j; j = nx) {
             nx = j->next;
             for (size_t d = 0; d < j->ndoc; d++) j->docs[d].lp = all[k++].lp;
-            j->done = 1;
+            j->status = 0; j->done = 1;
             pthread_cond_signal(&j->cv);
         }
-        bq_st.fwd_ms += tr; bq_st.fwd++; bq_st.docs += total; bq_st.tok += tok; bq_st.jobs += njob;
+        bq_st.fwd_ms += tr; bq_st.fwd++; bq_st.docs += total; bq_st.tok += live_tok; bq_st.jobs += njob;
         pthread_mutex_unlock(&bq_mu);
         free(all);
     }
     return NULL;
 }
 
-static void submit_and_wait(Doc *docs, size_t ndoc) {
-    Job job = { docs, ndoc, 0, 0, PTHREAD_COND_INITIALIZER, NULL };
+static int submit_and_wait(Doc *docs, size_t ndoc, int fd, double deadline_ms) {
+    Job job = { docs, ndoc, 0, fd, deadline_ms, 0, 0, PTHREAD_COND_INITIALIZER, NULL };
     for (size_t d = 0; d < ndoc; d++) job.ntok += docs[d].tk.n;
     pthread_mutex_lock(&bq_mu);
     if (bq_tail) bq_tail->next = &job; else bq_head = &job;
@@ -3419,9 +3715,14 @@ static void submit_and_wait(Doc *docs, size_t ndoc) {
     bq_tok += job.ntok;
     if (t_presub) { bq_presub--; t_presub = 0; }
     pthread_cond_signal(&bq_new);
+#if defined(PF_ANE)
+    pthread_cond_signal(&aq_new);
+#endif
     while (!job.done) pthread_cond_wait(&job.cv, &bq_mu);
+    int st = job.status;
     pthread_mutex_unlock(&bq_mu);
     pthread_cond_destroy(&job.cv);
+    return st;
 }
 
 /* ------------------------------------------------------------- HTTP server */
@@ -3458,7 +3759,120 @@ static void presub_count(void) {
 }
 static void presub_release(void) {
     if (!t_presub) return;
-    pthread_mutex_lock(&bq_mu); bq_presub--; t_presub = 0; pthread_cond_signal(&bq_new); pthread_mutex_unlock(&bq_mu);
+    pthread_mutex_lock(&bq_mu);
+    bq_presub--; t_presub = 0;
+    pthread_cond_signal(&bq_new);
+#if defined(PF_ANE)
+    pthread_cond_signal(&aq_new);
+#endif
+    pthread_mutex_unlock(&bq_mu);
+}
+
+static double hdr_double(const char *h, size_t n, const char *name) {
+    size_t nl = strlen(name);
+    for (size_t i = 0; i + nl < n; i++)
+        if ((i == 0 || h[i - 1] == '\n') && !strncasecmp(h + i, name, nl))
+            return strtod(h + i + nl, NULL);
+    return 0.0;
+}
+
+static void lp_cat_scores(const float *lp, size_t n, float scores[NCAT]) {
+    memset(scores, 0, NCAT * sizeof(float));
+    if (!lp || n == 0) return;
+    for (size_t t = 0; t < n; t++) {
+        const float *p = lp + t * NC;
+        if (p[0] > -1e-4f) continue; /* P(O) > 0.9999 -> skip expf */
+        for (int c = 0; c < NCAT; c++) {
+            float sc = expf(p[1 + 4 * c]) + expf(p[2 + 4 * c]) +
+                       expf(p[3 + 4 * c]) + expf(p[4 + 4 * c]);
+            if (sc > 1.0f) sc = 1.0f;
+            if (sc > scores[c]) scores[c] = sc;
+        }
+    }
+}
+
+typedef struct {
+    int tier;             /* 0=cascade, 1=ane/decision_only, 2=moe */
+    int policy;           /* 0=redact, 1=block, 2=allow */
+    int include_redacted; /* 1 to emit "redacted" string */
+    int include_spans;    /* 1 to emit "spans" array */
+    uint32_t block_mask;  /* category bitmask forcing decision="block" */
+} DecOpts;
+
+/* Lightweight top-level JSON option scan for /v1/moderations & /v1/decisions */
+static void parse_decision_opts(const char *s, size_t n, DecOpts *o) {
+    memset(o, 0, sizeof *o);
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    if (i >= n || s[i] != '{') return;
+    i++;
+    int depth = 1;
+    while (i < n && depth > 0) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+        if (i >= n) break;
+        if (s[i] == '}') { depth--; i++; continue; }
+        if (depth == 1 && s[i] == '"') {
+            size_t ks = ++i;
+            while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+            size_t ke = i; if (i < n) i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= n || s[i] != ':') continue;
+            i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            size_t kl = ke - ks;
+            if (kl == 4 && !memcmp(s + ks, "tier", 4) && i < n && s[i] == '"') {
+                size_t vs = ++i; while (i < n && s[i] != '"') i++;
+                size_t vl = i - vs; if (i < n) i++;
+                if ((vl == 3 && !memcmp(s + vs, "ane", 3)) ||
+                    (vl == 13 && !memcmp(s + vs, "decision_only", 13))) o->tier = 1;
+                else if (vl == 3 && !memcmp(s + vs, "moe", 3)) o->tier = 2;
+                continue;
+            }
+            if (kl == 6 && !memcmp(s + ks, "policy", 6) && i < n && s[i] == '"') {
+                size_t vs = ++i; while (i < n && s[i] != '"') i++;
+                size_t vl = i - vs; if (i < n) i++;
+                if (vl == 5 && !memcmp(s + vs, "block", 5)) o->policy = 1;
+                else if (vl == 5 && !memcmp(s + vs, "allow", 5)) o->policy = 2;
+                continue;
+            }
+            if (kl == 16 && !memcmp(s + ks, "include_redacted", 16)) {
+                if (i + 4 <= n && !memcmp(s + i, "true", 4)) { o->include_redacted = 1; i += 4; }
+                continue;
+            }
+            if (kl == 13 && !memcmp(s + ks, "include_spans", 13)) {
+                if (i + 4 <= n && !memcmp(s + i, "true", 4)) { o->include_spans = 1; i += 4; }
+                continue;
+            }
+            if (kl == 13 && !memcmp(s + ks, "decision_only", 13)) {
+                if (i + 4 <= n && !memcmp(s + i, "true", 4)) { o->tier = 1; i += 4; }
+                continue;
+            }
+            if (kl == 16 && !memcmp(s + ks, "block_categories", 16) && i < n && s[i] == '[') {
+                i++;
+                while (i < n && s[i] != ']') {
+                    if (s[i] == '"') {
+                        size_t vs = ++i; while (i < n && s[i] != '"') i++;
+                        size_t vl = i - vs; if (i < n) i++;
+                        for (int c = 0; c < NCAT; c++)
+                            if (strlen(CAT[c]) == vl && !memcmp(CAT[c], s + vs, vl)) o->block_mask |= (1u << c);
+                    } else i++;
+                }
+                if (i < n) i++;
+                continue;
+            }
+        }
+        /* skip value */
+        if (s[i] == '"') { i++; while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; } if (i < n) i++; }
+        else if (s[i] == '{' || s[i] == '[') { depth++; i++; }
+        else if (s[i] == '}' || s[i] == ']') { depth--; i++; }
+        else i++;
+    }
+}
+
+static void sb_f4(SB *b, float v) {
+    char t[32];
+    int n = snprintf(t, sizeof t, "%.4f", v);
+    if (n > 0) sb_put(b, t, (size_t)n);
 }
 
 static int http_handle(int fd, int use_argmax, SB *carry) {
@@ -3496,13 +3910,24 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                              : hdr_has(req.p, hdr_end, "connection:", "keep-alive"));
     if (t_keep && req.n > hdr_end + body_len)
         sb_put(carry, req.p + hdr_end + body_len, req.n - hdr_end - body_len);
+    double timeout_ms = hdr_double(req.p, hdr_end, "x-request-timeout-ms:");
+    double deadline_ms = timeout_ms > 0.0 ? now_ms() + timeout_ms : 0.0;
     if (!strcmp(method, "GET") && !strcmp(path, "/stats")) {
-        char b[384];
+        char b[768];
         pthread_mutex_lock(&bq_mu);
-        int n = snprintf(b, sizeof b, "{\"t_ms\":%.3f,\"forwards\":%zu,\"jobs\":%zu,\"docs\":%zu,"
-                         "\"tokens\":%zu,\"run_docs_ms\":%.3f,\"linger_ms\":%.3f,\"queued_tok\":%zu}",
+        uint64_t sch = 0, scm = 0;
+        pthread_mutex_lock(&g_sc_mu); sch = g_sc_hits; scm = g_sc_misses; pthread_mutex_unlock(&g_sc_mu);
+        int n = snprintf(b, sizeof b,
+                         "{\"t_ms\":%.3f,\"forwards\":%zu,\"jobs\":%zu,\"docs\":%zu,"
+                         "\"tokens\":%zu,\"run_docs_ms\":%.3f,\"linger_ms\":%.3f,\"queued_tok\":%zu,"
+                         "\"ane_batches\":%zu,\"ane_docs\":%zu,\"ane_ms\":%.3f,"
+                         "\"cancelled\":%zu,\"timed_out\":%zu,\"decisions\":%zu,"
+                         "\"seg_cache_hits\":%llu,\"seg_cache_misses\":%llu}",
                          now_ms(), bq_st.fwd, bq_st.jobs, bq_st.docs, bq_st.tok, bq_st.fwd_ms,
-                         bq_st.wait_ms, bq_tok);
+                         bq_st.wait_ms, bq_tok,
+                         bq_st.ane_batches, bq_st.ane_docs, bq_st.ane_ms,
+                         bq_st.cancelled, bq_st.timed_out, bq_st.decisions,
+                         (unsigned long long)sch, (unsigned long long)scm);
         pthread_mutex_unlock(&bq_mu);
         http_send(fd, "200 OK", b, (size_t)n);
         free(req.p); return t_keep;
@@ -3526,55 +3951,283 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
         goto out;
     }
     {
+        DecOpts dopt = {0};
+        if (ad->mode > 0) parse_decision_opts(w.s, w.n, &dopt);
+        int allow_cache_read  = g_seg_cache && (dopt.tier != 2);
+        int allow_cache_write = g_seg_cache && (dopt.tier == 0);
+        int want_cat = (ad->mode > 0);
+        int use_ane = g_ane && (dopt.tier != 2);
+
         Doc *docs = calloc(w.nf ? w.nf : 1, sizeof *docs);
+        uint8_t  s_ch[32] = {0}, s_ao[32] = {0}, s_tier[32] = {0};
+        uint8_t *s_ct[32] = {0};
+        size_t   s_ui[32];
+        float    s_cs[32 * NCAT];
+        memset(s_cs, 0, sizeof s_cs);
+        uint8_t  *ch   = w.nf <= 32 ? s_ch   : calloc(w.nf, 1);
+        uint8_t  *ao   = w.nf <= 32 ? s_ao   : calloc(w.nf, 1);
+        uint8_t  *tier = w.nf <= 32 ? s_tier : calloc(w.nf, 1); /* 0=cache, 1=ane, 2=ane_direct, 3=moe */
+        uint8_t **ct   = w.nf <= 32 ? s_ct   : calloc(w.nf, sizeof *ct);
+        size_t   *ui   = w.nf <= 32 ? s_ui   : malloc(w.nf * sizeof *ui);
+        float    *cs   = w.nf <= 32 ? s_cs   : calloc(w.nf * NCAT, sizeof(float));
+        size_t nu = 0;
         for (size_t i = 0; i < w.nf; i++) {
             docs[i].txt = w.f[i].txt; docs[i].len = w.f[i].len;
             tokenize((const uint8_t *)docs[i].txt, docs[i].len, &docs[i].tk);
-        }
-#if defined(PF_ANE)
-        if (g_ane && w.nf > 0) {
-            AneDoc s_ad[32]; uint8_t s_fl[32];
-            AneDoc *ad = w.nf <= 32 ? s_ad : malloc(w.nf * sizeof *ad);
-            uint8_t *fl = w.nf <= 32 ? s_fl : malloc(w.nf);
-            for (size_t i = 0; i < w.nf; i++) ad[i] = (AneDoc){ docs[i].tk.id, docs[i].tk.n, &docs[i].lp };
-            pthread_mutex_lock(&g_ane_mu);
-            ane_screen_docs(ad, w.nf, fl, NULL);
-            pthread_mutex_unlock(&g_ane_mu);
-            size_t nf = 0;
-            for (size_t i = 0; i < w.nf; i++) if (fl[i] == 1) nf++;
-            if (nf == 0) {
-                presub_release();
-            } else if (nf == w.nf) {
-                submit_and_wait(docs, w.nf);
-            } else {
-                Doc *fd = calloc(nf, sizeof *fd);
-                size_t *fi = malloc(nf * sizeof *fi);
-                for (size_t i = 0, k = 0; i < w.nf; i++)
-                    if (fl[i] == 1) { fd[k] = docs[i]; fi[k++] = i; }
-                submit_and_wait(fd, nf);
-                for (size_t k = 0; k < nf; k++) docs[fi[k]].lp = fd[k].lp;
-                free(fd); free(fi);
+            if (allow_cache_read && docs[i].tk.n > 0 && docs[i].tk.n <= SEG_CACHE_MAX_T) {
+                uint8_t tmp_t[SEG_CACHE_MAX_T];
+                int is_ao = 0;
+                if (seg_cache_get(docs[i].tk.id, docs[i].tk.n, tmp_t, &is_ao, cs + i * NCAT)) {
+                    ch[i] = 1; ao[i] = (uint8_t)is_ao; tier[i] = 0;
+                    if (!is_ao) { ct[i] = malloc(docs[i].tk.n); memcpy(ct[i], tmp_t, docs[i].tk.n); }
+                    continue;
+                }
             }
-            if (w.nf > 32) { free(ad); free(fl); }
-        } else
-#endif
-        submit_and_wait(docs, w.nf);
-        SB out2 = {0};
-        size_t pos = 0;
-        for (size_t i = 0; i < w.nf; i++) {       /* splice masked strings back */
-            sb_put(&out2, w.s + pos, w.f[i].vs - pos);
-            SB masked = {0};
-            mask_doc_sb(docs[i].txt, docs[i].len, &docs[i].tk, docs[i].lp, use_argmax, &masked);
-            sb_str(&out2, "\"");
-            json_encode_sb(&out2, masked.p, masked.n);
-            sb_str(&out2, "\"");
-            free(masked.p);
-            pos = w.f[i].ve;
+            if (docs[i].tk.n > 0) ui[nu++] = i;
+            else { ch[i] = 1; ao[i] = 1; tier[i] = 0; }
         }
-        sb_put(&out2, w.s + pos, w.n - pos);
-        http_send(fd, "200 OK", out2.p, out2.n);
-        free(out2.p);
-        for (size_t i = 0; i < w.nf; i++) doc_free(&docs[i]);
+        int aborted = 0;
+        if (nu == 0) {
+            presub_release();
+        } else {
+#if defined(PF_ANE)
+            if (use_ane) {
+                AneDoc s_ad[32]; uint8_t s_fl[32]; float s_sc[32];
+                AneDoc  *ad_u = nu <= 32 ? s_ad : malloc(nu * sizeof *ad_u);
+                uint8_t *fl   = nu <= 32 ? s_fl : malloc(nu);
+                float   *sc   = nu <= 32 ? s_sc : malloc(nu * sizeof(float));
+                float   *ucs  = want_cat ? calloc(nu * NCAT, sizeof(float)) : NULL;
+                for (size_t k = 0; k < nu; k++) {
+                    size_t idx = ui[k];
+                    ad_u[k] = (AneDoc){ docs[idx].tk.id, docs[idx].tk.n, &docs[idx].lp };
+                }
+                aborted = ane_submit_and_wait(ad_u, nu, fl, sc, ucs, fd, deadline_ms);
+                if (!aborted) {
+                    size_t nf = 0;
+                    for (size_t k = 0; k < nu; k++) {
+                        size_t idx = ui[k];
+                        if (ucs) memcpy(cs + idx * NCAT, ucs + k * NCAT, NCAT * sizeof(float));
+                        if (fl[k] == 0) {
+                            tier[idx] = 1; /* ane clean */
+                        } else if (fl[k] == 2) {
+                            tier[idx] = 2; /* ane_direct */
+                        } else {
+                            /* fl[k] == 1: deferred to 1.5B MoE unless System-1 decision_only mode */
+                            if (ad->mode > 0 && dopt.tier == 1 && !dopt.include_redacted && !dopt.include_spans) {
+                                tier[idx] = 1; /* System-1 ANE-only decision */
+                            } else {
+                                tier[idx] = 3; /* moe */
+                                nf++;
+                            }
+                        }
+                    }
+                    if (nf == 0) {
+                        presub_release();
+                    } else {
+                        Doc *fd_d = calloc(nf, sizeof *fd_d);
+                        size_t *fi = malloc(nf * sizeof *fi);
+                        for (size_t k = 0, j = 0; k < nu; k++) {
+                            size_t idx = ui[k];
+                            if (tier[idx] == 3) { fd_d[j] = docs[idx]; fi[j++] = idx; }
+                        }
+                        aborted = submit_and_wait(fd_d, nf, fd, deadline_ms);
+                        if (!aborted)
+                            for (size_t j = 0; j < nf; j++) docs[fi[j]].lp = fd_d[j].lp;
+                        free(fd_d); free(fi);
+                    }
+                } else {
+                    presub_release();
+                }
+                free(ucs);
+                if (nu > 32) { free(ad_u); free(fl); free(sc); }
+            } else
+#endif
+            {
+                for (size_t k = 0; k < nu; k++) tier[ui[k]] = 3;
+                if (nu == w.nf) {
+                    aborted = submit_and_wait(docs, w.nf, fd, deadline_ms);
+                } else {
+                    Doc *ud = calloc(nu, sizeof *ud);
+                    for (size_t k = 0; k < nu; k++) ud[k] = docs[ui[k]];
+                    aborted = submit_and_wait(ud, nu, fd, deadline_ms);
+                    if (!aborted)
+                        for (size_t k = 0; k < nu; k++) docs[ui[k]].lp = ud[k].lp;
+                    free(ud);
+                }
+            }
+        }
+
+        if (aborted == 2) {
+            http_send(fd, "408 Request Timeout", "{\"error\":\"request timed out\"}", 29);
+        } else if (aborted == 1) {
+            t_keep = 0; /* client disconnected — drop silently */
+        } else if (ad->mode == 0) {
+            /* Standard /redact, /redact/openai, /redact/anthropic JSON splice */
+            SB out2 = {0};
+            size_t pos = 0;
+            for (size_t i = 0; i < w.nf; i++) {
+                sb_put(&out2, w.s + pos, w.f[i].vs - pos);
+                sb_str(&out2, "\"");
+                if (ch[i]) {
+                    if (ao[i]) {
+                        json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                    } else {
+                        Span *sp = malloc((docs[i].tk.n + 1) * sizeof *sp);
+                        size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
+                        SB masked = {0};
+                        mask_doc_spans_sb(docs[i].txt, docs[i].len, sp, ns, &masked);
+                        json_encode_sb(&out2, masked.p, masked.n);
+                        free(masked.p); free(sp);
+                    }
+                } else if (!docs[i].lp) {
+                    if (allow_cache_write) seg_cache_put(docs[i].tk.id, docs[i].tk.n, NULL, 1, NULL);
+                    json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                } else {
+                    size_t tn = docs[i].tk.n;
+                    uint8_t s_lab[512];
+                    uint8_t *lab = tn <= 512 ? s_lab : malloc(tn);
+                    if (use_argmax) argmax_labels(docs[i].lp, (int)tn, lab);
+                    else            viterbi(docs[i].lp, (int)tn, lab);
+                    int is_ao = 1;
+                    for (size_t t = 0; t < tn; t++) if (lab[t]) { is_ao = 0; break; }
+                    if (allow_cache_write) {
+                        float sc8[NCAT] = {0};
+                        if (!is_ao) lp_cat_scores(docs[i].lp, tn, sc8);
+                        seg_cache_put(docs[i].tk.id, tn, lab, is_ao, sc8);
+                    }
+                    if (is_ao) {
+                        json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                    } else {
+                        Span *sp = malloc((tn + 1) * sizeof *sp);
+                        size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
+                        SB masked = {0};
+                        mask_doc_spans_sb(docs[i].txt, docs[i].len, sp, ns, &masked);
+                        json_encode_sb(&out2, masked.p, masked.n);
+                        free(masked.p); free(sp);
+                    }
+                    if (tn > 512) free(lab);
+                }
+                sb_str(&out2, "\"");
+                pos = w.f[i].ve;
+            }
+            sb_put(&out2, w.s + pos, w.n - pos);
+            http_send(fd, "200 OK", out2.p, out2.n);
+            free(out2.p);
+        } else {
+            /* OpenAI-compatible Decision API: POST /v1/moderations (mode 1) & POST /v1/decisions (mode 2) */
+            pthread_mutex_lock(&bq_mu);
+            uint64_t seq = ++g_dec_seq;
+            bq_st.decisions += w.nf;
+            pthread_mutex_unlock(&bq_mu);
+            static const char *TIER_NAME[4] = {"cache", "ane", "ane_direct", "moe"};
+            SB out2 = {0};
+            char hdr_id[96];
+            int hn = snprintf(hdr_id, sizeof hdr_id,
+                              "{\"id\":\"pf-%s-%llu\",\"model\":\"privacy-filter-v3.5\",\"results\":[",
+                              ad->mode == 1 ? "modr" : "dec", (unsigned long long)seq);
+            sb_put(&out2, hdr_id, (size_t)hn);
+            for (size_t i = 0; i < w.nf; i++) {
+                if (i) sb_str(&out2, ",");
+                uint32_t cat_mask = 0;
+                float *sc8 = cs + i * NCAT;
+                Span *sp = NULL;
+                size_t ns = 0;
+                int has_sp = 0;
+                if (ch[i]) {
+                    if (!ao[i]) {
+                        sp = malloc((docs[i].tk.n + 1) * sizeof *sp);
+                        ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
+                        has_sp = 1;
+                        for (size_t s = 0; s < ns; s++) {
+                            cat_mask |= (1u << sp[s].cat);
+                            if (sc8[sp[s].cat] < 0.5f) sc8[sp[s].cat] = 0.999f;
+                        }
+                    }
+                } else if (docs[i].lp) {
+                    size_t tn = docs[i].tk.n;
+                    uint8_t s_lab[512];
+                    uint8_t *lab = tn <= 512 ? s_lab : malloc(tn);
+                    if (use_argmax) argmax_labels(docs[i].lp, (int)tn, lab);
+                    else            viterbi(docs[i].lp, (int)tn, lab);
+                    int is_ao = 1;
+                    for (size_t t = 0; t < tn; t++) if (lab[t]) { is_ao = 0; break; }
+                    lp_cat_scores(docs[i].lp, tn, sc8);
+                    if (allow_cache_write) seg_cache_put(docs[i].tk.id, tn, lab, is_ao, sc8);
+                    if (!is_ao) {
+                        sp = malloc((tn + 1) * sizeof *sp);
+                        ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
+                        has_sp = 1;
+                        for (size_t s = 0; s < ns; s++) cat_mask |= (1u << sp[s].cat);
+                    }
+                    if (tn > 512) free(lab);
+                } else {
+                    /* No lp: either ANE clean (tier=1, all sc8 tiny) or ANE decision_only flagged! */
+                    for (int c = 0; c < NCAT; c++)
+                        if (sc8[c] >= 0.5f) cat_mask |= (1u << c);
+                    if (allow_cache_write && cat_mask == 0)
+                        seg_cache_put(docs[i].tk.id, docs[i].tk.n, NULL, 1, sc8);
+                }
+                int flagged = (cat_mask != 0);
+                sb_str(&out2, "{\"flagged\":");
+                sb_str(&out2, flagged ? "true" : "false");
+                if (ad->mode == 2) {
+                    const char *dec = "allow";
+                    if (flagged) {
+                        if (dopt.policy == 2) dec = "allow";
+                        else if (dopt.policy == 1 || (cat_mask & dopt.block_mask)) dec = "block";
+                        else dec = "redact";
+                    }
+                    sb_str(&out2, ",\"decision\":\""); sb_str(&out2, dec);
+                    sb_str(&out2, "\",\"tier\":\""); sb_str(&out2, TIER_NAME[tier[i] & 3]);
+                    sb_str(&out2, "\"");
+                }
+                sb_str(&out2, ",\"categories\":{");
+                for (int c = 0; c < NCAT; c++) {
+                    if (c) sb_str(&out2, ",");
+                    sb_str(&out2, "\""); sb_str(&out2, CAT[c]); sb_str(&out2, "\":");
+                    sb_str(&out2, (cat_mask & (1u << c)) ? "true" : "false");
+                }
+                sb_str(&out2, "},\"category_scores\":{");
+                for (int c = 0; c < NCAT; c++) {
+                    if (c) sb_str(&out2, ",");
+                    sb_str(&out2, "\""); sb_str(&out2, CAT[c]); sb_str(&out2, "\":");
+                    sb_f4(&out2, sc8[c]);
+                }
+                sb_str(&out2, "}");
+                if (ad->mode == 2 && dopt.include_redacted) {
+                    sb_str(&out2, ",\"redacted\":\"");
+                    if (has_sp && ns > 0) {
+                        SB masked = {0};
+                        mask_doc_spans_sb(docs[i].txt, docs[i].len, sp, ns, &masked);
+                        json_encode_sb(&out2, masked.p, masked.n);
+                        free(masked.p);
+                    } else {
+                        json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                    }
+                    sb_str(&out2, "\"");
+                }
+                if (ad->mode == 2 && dopt.include_spans) {
+                    sb_str(&out2, ",\"spans\":[");
+                    for (size_t s = 0; s < ns; s++) {
+                        sb_str(&out2, s ? ",{\"label\":\"" : "{\"label\":\"");
+                        sb_str(&out2, CAT[sp[s].cat]);
+                        sb_str(&out2, "\",\"start\":"); sb_u32(&out2, sp[s].bs);
+                        sb_str(&out2, ",\"end\":");     sb_u32(&out2, sp[s].be);
+                        sb_str(&out2, ",\"text\":\"");
+                        json_encode_sb(&out2, docs[i].txt + sp[s].bs, sp[s].be - sp[s].bs);
+                        sb_str(&out2, "\"}");
+                    }
+                    sb_str(&out2, "]");
+                }
+                sb_str(&out2, "}");
+                free(sp);
+            }
+            sb_str(&out2, "]}");
+            http_send(fd, "200 OK", out2.p, out2.n);
+            free(out2.p);
+        }
+        for (size_t i = 0; i < w.nf; i++) { free(ct[i]); doc_free(&docs[i]); }
+        if (w.nf > 32) { free(ch); free(ao); free(tier); free(ct); free(ui); free(cs); }
         free(docs);
     }
 out:
@@ -3602,13 +4255,16 @@ static void http_serve(int port, int n_ctx, int use_argmax) {
     signal(SIGPIPE, SIG_IGN);
     g_nctx_srv = n_ctx; g_argmax_srv = use_argmax;
     spawn(batcher_main, NULL, 1);
+#if defined(PF_ANE)
+    if (g_ane) spawn(ane_batcher_main, NULL, 1);
+#endif
     int s = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr = { htonl(INADDR_LOOPBACK) } };
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4096)) die("bind/listen failed");
-    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic)\n", port);
+    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic, /v1/moderations, /v1/decisions)\n", port);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
@@ -3704,7 +4360,7 @@ static void *ane_stream_worker(void *arg) {
         AneDoc *ad = malloc(n * sizeof *ad);
         for (size_t i = 0; i < n; i++) ad[i] = (AneDoc){ q->docs[d0 + i].tk.id, q->docs[d0 + i].tk.n, &q->docs[d0 + i].lp };
         AneSlice *sl = NULL; size_t nsl = 0;
-        ane_screen_slices(ad, n, 256, &sl, &nsl);
+        ane_screen_slices(ad, n, g_slice_pad, &sl, &nsl);
         free(ad);
         if (nsl > 0) {
             size_t ftok = 0;
@@ -3793,7 +4449,7 @@ static void dump_teacher_bin(const char *path, const Doc *docs, size_t ndoc, siz
 int main(int argc, char **argv) {
     const char *model_dir = getenv("PF_MODEL") ? getenv("PF_MODEL") : "model";
     int n_ctx = 4096, json = 0, use_argmax = 0, stats = 0, dump = 0;
-    int lines = 0, batch_tok = 0, serve_port = 0, exact = 0, q8 = -1, want_metal = -1, want_hetero = -1, want_ane = -1;
+    int lines = 0, batch_tok = 0, serve_port = 0, exact = 0, q8 = -1, want_metal = -1, want_hetero = -1, want_ane = -1, want_seg_cache = -1;
     const char *file = NULL, *trim = NULL, *calib = NULL, *dump_teacher = NULL, *screen_mode = "strict";
     float screen_thresh = -1000.0f, direct_margin = -1000.0f;
     char *text = NULL; size_t text_len = 0;
@@ -3812,8 +4468,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "--linger-fixed")) g_linger_fixed = 1;
         else if (!strcmp(argv[a], "--no-keepalive")) g_keepalive = 0;
         else if (!strcmp(argv[a], "--linger-gap") && a + 1 < argc) g_gap_us = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--ane-linger") && a + 1 < argc) g_ane_linger_us = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--dispatch-tok") && a + 1 < argc) g_dispatch_tok = atol(argv[++a]);
         else if (!strcmp(argv[a], "--skip-beta") && a + 1 < argc) g_skip_beta = (float)atof(argv[++a]);
+        else if (!strcmp(argv[a], "--case-beta") && a + 1 < argc) g_skip_beta = -(float)atof(argv[++a]);
+        else if (!strcmp(argv[a], "--slice-pad") && a + 1 < argc) { g_slice_pad = atoi(argv[++a]); if (g_slice_pad < 0) g_slice_pad = 0; }
+        else if (!strcmp(argv[a], "--seg-cache")) want_seg_cache = 1;
+        else if (!strcmp(argv[a], "--no-seg-cache")) want_seg_cache = 0;
         else if (!strcmp(argv[a], "--trim") && a + 1 < argc) trim = argv[++a];
         else if (!strcmp(argv[a], "--calib") && a + 1 < argc) calib = argv[++a];
         else if (!strcmp(argv[a], "--exact")) exact = 1;
@@ -3866,13 +4527,15 @@ int main(int argc, char **argv) {
     if (q8 < 0) q8 = !exact && !calib && sme2_usable() && !g_metal;
     if (q8 && calib) die("--calib needs the bf16 experts (drop --int8)");
     g_q8 = q8;
+    g_seg_cache = (want_seg_cache >= 0) ? want_seg_cache : (serve_port != 0);
+    if (exact || calib || dump || dump_teacher) g_seg_cache = 0;
     if (trim) trim_read_mask(trim);
     viterbi_init();
     if (serve_port) {
         if (calib) die("--calib is not supported with --serve");
         tk_load(model_dir);
 #if defined(PF_ANE)
-        if (g_ane) g_ane = ane_init(model_dir, screen_mode, screen_thresh, direct_margin, 0);
+        if (g_ane) g_ane = ane_init(model_dir, screen_mode, screen_thresh, direct_margin, 2);
 #endif
         if (g_metal) {
             model_load(model_dir, 1);
@@ -3956,6 +4619,55 @@ int main(int argc, char **argv) {
         for (size_t d = 0; d < ndoc; d++)
             for (size_t t = 0; t < docs[d].tk.n; t++) printf("%d\n", docs[d].tk.id[t]);
         return 0;
+    }
+    /* Optional CLI exact segment deduplication (--seg-cache): only run unique token sequences! */
+    Doc *all_docs = docs;
+    size_t all_ndoc = ndoc, all_tok = total_tok;
+    size_t *dup_map = NULL;
+    size_t dedup_hits = 0;
+    if (g_seg_cache && ndoc > 1) {
+        size_t cap = 16;
+        while (cap < ndoc * 2) cap <<= 1;
+        size_t mask = cap - 1;
+        size_t *ht = malloc(cap * sizeof *ht);
+        uint64_t *hh1 = malloc(ndoc * sizeof *hh1), *hh2 = malloc(ndoc * sizeof *hh2);
+        memset(ht, 0xff, cap * sizeof *ht);
+        dup_map = malloc(ndoc * sizeof *dup_map);
+        Doc *udocs = calloc(ndoc, sizeof *udocs);
+        size_t nu = 0, utok = 0;
+        for (size_t d = 0; d < ndoc; d++) {
+            uint64_t h1, h2;
+            seg_hash128(docs[d].tk.id, docs[d].tk.n, &h1, &h2);
+            hh1[d] = h1; hh2[d] = h2;
+            size_t slot = (size_t)(h1 & mask), found = (size_t)-1;
+            while (ht[slot] != (size_t)-1) {
+                size_t u = ht[slot];
+                if (hh1[u] == h1 && hh2[u] == h2 && udocs[u].tk.n == docs[d].tk.n &&
+                    (docs[d].tk.n == 0 || memcmp(udocs[u].tk.id, docs[d].tk.id, docs[d].tk.n * sizeof(int32_t)) == 0)) {
+                    found = u; break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            if (found != (size_t)-1) {
+                dup_map[d] = found;
+                dedup_hits++;
+            } else {
+                ht[slot] = nu;
+                hh1[nu] = h1; hh2[nu] = h2;
+                udocs[nu] = docs[d];
+                dup_map[d] = nu;
+                utok += docs[d].tk.n;
+                nu++;
+            }
+        }
+        free(ht); free(hh1); free(hh2);
+        if (dedup_hits > 0) {
+            docs = udocs;
+            ndoc = nu;
+            total_tok = utok;
+        } else {
+            free(udocs); free(dup_map); dup_map = NULL;
+        }
     }
     /* Optional ANE fast-path PII screener with window-level selective routing (+-256 pad)
      * and overlapped tri-engine streaming (ANE producer || Metal GPU + CPU SME2 consumer). */
@@ -4099,7 +4811,7 @@ int main(int argc, char **argv) {
             AneDoc *ad = malloc(ndoc * sizeof *ad);
             for (size_t d = 0; d < ndoc; d++) ad[d] = (AneDoc){ docs[d].tk.id, docs[d].tk.n, &docs[d].lp };
             size_t nsl = 0;
-            ane_screen_slices(ad, ndoc, 256, &sing_sl, &nsl);
+            ane_screen_slices(ad, ndoc, g_slice_pad, &sing_sl, &nsl);
             free(ad);
             run_ndoc = nsl;
             run_tok = 0;
@@ -4193,6 +4905,11 @@ int main(int argc, char **argv) {
             }
         return 0;
     }
+    if (dup_map) {
+        for (size_t d = 0; d < all_ndoc; d++) all_docs[d].lp = docs[dup_map[d]].lp;
+        free(docs); free(dup_map);
+        docs = all_docs; ndoc = all_ndoc; total_tok = all_tok;
+    }
     if (ndoc >= 16) {
         size_t blk = 32, nb = (ndoc + blk - 1) / blk;
         SB *outs = calloc(nb, sizeof *outs);
@@ -4224,6 +4941,9 @@ int main(int argc, char **argv) {
         if (run_ndoc > 0)
         fprintf(stderr, "phases (%s%s): norm+qkv %.0fms | attn+router %.0fms | experts %.0fms | head %.0fms\n",
                 g_sme ? "sme2" : "vector", g_q8 ? ", int8 experts" : "", ph_ms[0], ph_ms[1], ph_ms[2], ph_ms[3]);
+        if (dedup_hits > 0)
+            fprintf(stderr, "seg-cache: %zu/%zu docs deduplicated (%.1f%% hits)\n",
+                    dedup_hits, all_ndoc, 100.0 * dedup_hits / all_ndoc);
         fprintf(stderr,
                 "load+tokenize %.0fms | %zu docs, %zu tok, %d batches | forward %.0fms (%.1f tok/s) | decode %.1fms\n",
                 t1 - t0, ndoc, total_tok, g_nbatch, t2 - t1,

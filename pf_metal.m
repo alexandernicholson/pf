@@ -368,7 +368,7 @@ static const char *PF_MSL_SOURCE =
 "    }\n"
 "}\n"
 "\n"
-"/* 7. Router bias + Top-4 softmax -> eidx[T][4], gates[T][4]. 1 simdgroup/token. */\n"
+"/* 7. Router bias + Top-4 softmax (+ optional CASE contribution-aware expert skipping). */\n"
 "kernel void k_router_topk(\n"
 "    device const float *logits [[buffer(0)]],\n"
 "    device const bfloat *gate_b [[buffer(1)]],\n"
@@ -376,6 +376,7 @@ static const char *PF_MSL_SOURCE =
 "    device float *gates [[buffer(3)]],\n"
 "    constant uint &T [[buffer(4)]],\n"
 "    constant float &skip_beta [[buffer(5)]],\n"
+"    device const float *enorm [[buffer(6)]],\n"
 "    uint tgid [[threadgroup_position_in_grid]],\n"
 "    uint sid [[simdgroup_index_in_threadgroup]],\n"
 "    uint lid [[thread_index_in_simdgroup]]) {\n"
@@ -415,6 +416,21 @@ static const char *PF_MSL_SOURCE =
 "            }\n"
 "            for (int s = keep; s < TOPK_C; s++) { best_e[s] = -1; best_v[s] = 0.0f; }\n"
 "            for (int s = 0; s < keep; s++) best_v[s] /= kden;\n"
+"        } else if (skip_beta < 0.0f) {\n"
+"            /* CASE (arXiv:2612.18209): contribution-aware skipping by gate * ||W_down[e]||_rms */\n"
+"            float cbeta = -skip_beta;\n"
+"            float contrib[TOPK_C];\n"
+"            float cmax = 0.0f; int top_s = 0;\n"
+"            for (int s = 0; s < TOPK_C; s++) {\n"
+"                contrib[s] = best_v[s] * enorm[best_e[s]];\n"
+"                if (contrib[s] > cmax) { cmax = contrib[s]; top_s = s; }\n"
+"            }\n"
+"            float thr = cbeta * cmax, kden = 0.0f;\n"
+"            for (int s = 0; s < TOPK_C; s++) {\n"
+"                if (s != top_s && contrib[s] < thr) { best_e[s] = -1; best_v[s] = 0.0f; }\n"
+"                else kden += best_v[s];\n"
+"            }\n"
+"            if (kden > 0.0f) for (int s = 0; s < TOPK_C; s++) best_v[s] /= kden;\n"
 "        }\n"
 "        for (int s = 0; s < TOPK_C; s++) {\n"
 "            eidx[(ulong)t * TOPK_C + s] = best_e[s];\n"
@@ -740,7 +756,8 @@ static struct {
     id<MTLCommandBuffer> cb[2];
 
     /* RoPE tables + private activations / MoE workspace */
-    id<MTLBuffer> rc, rs;
+    id<MTLBuffer> rc, rs, enorm;
+    int enorm_ready;
     id<MTLBuffer> x, tbh, qkv, ao, tmp, eidx, gates, moe;
     id<MTLBuffer> counts, seg, cursor, tiles, perm, H, ind_w1, ind_w2;
 
@@ -854,6 +871,12 @@ int metal_init(const MetalWeights *w, int cap, int max_rope, const float *rc, co
         }
         MG.rc = [dev newBufferWithBytes:rc length:(size_t)max_rope * (HD / 2) * 4 options:sh];
         MG.rs = [dev newBufferWithBytes:rs length:(size_t)max_rope * (HD / 2) * 4 options:sh];
+        MG.enorm = [dev newBufferWithLength:(size_t)NL * NE * 4 options:sh];
+        {
+            float *en = (float *)MG.enorm.contents;
+            for (int i = 0; i < NL * NE; i++) en[i] = 1.0f;
+            MG.enorm_ready = 0;
+        }
 
         MG.x     = [dev newBufferWithLength:cap_pad * D * 4 options:pr];
         MG.tbh   = [dev newBufferWithLength:cap_pad * D * 2 options:pr];
@@ -1001,7 +1024,30 @@ void metal_submit(int slot, const int32_t *ids, const int *pos, const int *sst, 
             }
             PROF_MARK(6);
 
-            /* 8. Router bias + Top-4 softmax */
+            /* 8. Router bias + Top-4 softmax (+ optional CASE contribution-aware skipping) */
+            if (skip_beta < 0.0f && !MG.enorm_ready) {
+                /* Lazily compute RMS scale of each expert's W_down (sampled every 16th weight -> ~2ms once) */
+                float *en = (float *)MG.enorm.contents;
+                const uint8_t *wb = (const uint8_t *)MG.wbuf.contents;
+                size_t nelem = (size_t)MG.ff * D;
+                for (int ll = 0; ll < NL; ll++) {
+                    const uint16_t *w2base = MG.trimmed ? (const uint16_t *)MG.L[ll].tw2.contents
+                                                        : (const uint16_t *)(wb + MG.L[ll].w2);
+                    for (int ee = 0; ee < NE; ee++) {
+                        const uint16_t *we = w2base + (size_t)ee * nelem;
+                        double ss = 0.0;
+                        size_t cnt = 0;
+                        for (size_t k = 0; k < nelem; k += 16) {
+                            uint32_t u = (uint32_t)we[k] << 16;
+                            float fv; memcpy(&fv, &u, 4);
+                            ss += (double)fv * (double)fv;
+                            cnt++;
+                        }
+                        en[ll * NE + ee] = (float)sqrt(ss / (double)(cnt ? cnt : 1));
+                    }
+                }
+                MG.enorm_ready = 1;
+            }
             [enc setComputePipelineState:MG.p_router_topk];
             [enc setBuffer:MG.tmp offset:0 atIndex:0];
             [enc setBuffer:MG.wbuf offset:L->gate_b atIndex:1];
@@ -1009,6 +1055,7 @@ void metal_submit(int slot, const int32_t *ids, const int *pos, const int *sst, 
             [enc setBuffer:MG.gates offset:0 atIndex:3];
             [enc setBytes:&uT length:4 atIndex:4];
             [enc setBytes:&skip_beta length:4 atIndex:5];
+            [enc setBuffer:MG.enorm offset:(size_t)l * NE * 4 atIndex:6];
             [enc dispatchThreadgroups:tg_tok threadsPerThreadgroup:th128];
 
             /* 9. On-GPU MoE routing: zero -> hist -> scan -> scatter */

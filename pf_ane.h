@@ -36,6 +36,11 @@ int  ane_init(const char *model_dir, const char *mode, float custom_thresh,
  * scores_out (optional, may be NULL) receives max any_pii logit per doc. */
 void ane_screen_docs(const AneDoc *docs, size_t ndoc, uint8_t *flags_out, float *scores_out);
 
+/* Extended doc screening that also populates per-doc max category probabilities
+ * cat_scores_out[d * 8 + cat] in [0, 1] directly from ANE (optional, may be NULL). */
+void ane_screen_docs_ex(const AneDoc *docs, size_t ndoc, uint8_t *flags_out,
+                        float *scores_out, float *cat_scores_out);
+
 /* Screen ndoc tokenized documents on ANE with window-level selective routing + v3 direct-PII fast-exit:
  * - Clean docs/windows: skipped completely (0 Metal/SME2).
  * - Confident v3 PII docs/windows: *docs[d].lp_out populated directly by ANE (0 Metal/SME2!).

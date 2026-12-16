@@ -109,12 +109,17 @@ typedef struct {
 } SurfLayout;
 
 typedef struct {
-    id in_mem_model;     /* _ANEInMemoryModel */
-    id loaded_model;     /* _ANEModel */
     id request;          /* _ANERequest (mapped once) */
     IOSurfaceRef s_x, s_em, s_vm, s_am, s_out;
-    SurfLayout l_x, l_em, l_vm, l_am, l_out;
     uint8_t *p_x, *p_em, *p_vm, *p_am, *p_out;
+} AneBuf;
+
+typedef struct {
+    id in_mem_model;     /* _ANEInMemoryModel */
+    id loaded_model;     /* _ANEModel */
+    SurfLayout l_x, l_em, l_vm, l_am, l_out;
+    AneBuf bufs[2];      /* double-buffered for B>1: CPU prep(k+1) overlaps ANE pred(k) */
+    int nbuf;
     int B;
 } AneDirectSlot;
 
@@ -233,21 +238,26 @@ static void unload_slot(AneDirectSlot *sl) {
             ((BOOL(*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
                 AG.client, sel_registerName("sessionHintWithModel:hint:options:report:error:"),
                 sl->loaded_model, @"ANEHintClientSessionStop", @{}, nil, &err);
-            if (sl->request)
-                ((void(*)(id, SEL, id, id))objc_msgSend)(
-                    AG.client, sel_registerName("unmapIOSurfacesWithModel:request:"),
-                    sl->loaded_model, sl->request);
+            for (int k = 0; k < sl->nbuf; k++) {
+                if (sl->bufs[k].request)
+                    ((void(*)(id, SEL, id, id))objc_msgSend)(
+                        AG.client, sel_registerName("unmapIOSurfacesWithModel:request:"),
+                        sl->loaded_model, sl->bufs[k].request);
+            }
         }
         ((BOOL(*)(id, SEL, unsigned int, NSError **))objc_msgSend)(
             sl->in_mem_model, sel_registerName("unloadWithQoS:error:"), ANE_QOS, &err);
-        sl->request = nil;
+        for (int k = 0; k < 2; k++) {
+            sl->bufs[k].request = nil;
+            if (sl->bufs[k].s_x)   { CFRelease(sl->bufs[k].s_x);   sl->bufs[k].s_x = NULL; }
+            if (sl->bufs[k].s_em)  { CFRelease(sl->bufs[k].s_em);  sl->bufs[k].s_em = NULL; }
+            if (sl->bufs[k].s_vm)  { CFRelease(sl->bufs[k].s_vm);  sl->bufs[k].s_vm = NULL; }
+            if (sl->bufs[k].s_am)  { CFRelease(sl->bufs[k].s_am);  sl->bufs[k].s_am = NULL; }
+            if (sl->bufs[k].s_out) { CFRelease(sl->bufs[k].s_out); sl->bufs[k].s_out = NULL; }
+        }
+        sl->nbuf = 0;
         sl->loaded_model = nil;
         sl->in_mem_model = nil;
-        if (sl->s_x)   { CFRelease(sl->s_x);   sl->s_x = NULL; }
-        if (sl->s_em)  { CFRelease(sl->s_em);  sl->s_em = NULL; }
-        if (sl->s_vm)  { CFRelease(sl->s_vm);  sl->s_vm = NULL; }
-        if (sl->s_am)  { CFRelease(sl->s_am);  sl->s_am = NULL; }
-        if (sl->s_out) { CFRelease(sl->s_out); sl->s_out = NULL; }
     }
 }
 
@@ -317,44 +327,50 @@ static int load_direct_slot(AneDirectSlot *sl, const char *mlmodelc_dir, int B) 
         NSUInteger want_in = (AG.d_mem > 0) ? 4 : 3;
         if (!inList || inList.count != want_in || !outList || outList.count != 1) return 0;
 
-        NSMutableArray *inObjs = [NSMutableArray arrayWithCapacity:want_in];
-        NSMutableArray *inIdx  = [NSMutableArray arrayWithCapacity:want_in];
-        for (NSUInteger i = 0; i < inList.count; i++) {
-            NSDictionary *entry = inList[i];
-            NSString *nm = entry[@"Name"];
-            SurfLayout L = read_layout(entry);
-            IOSurfaceRef s = make_surface(L.bytes);
-            if (!s) return 0;
-            if ([nm isEqualToString:@"x"])          { sl->s_x  = s; sl->l_x  = L; sl->p_x  = (uint8_t *)IOSurfaceGetBaseAddress(s); }
-            else if ([nm isEqualToString:@"e_mem"]) { sl->s_em = s; sl->l_em = L; sl->p_em = (uint8_t *)IOSurfaceGetBaseAddress(s); }
-            else if ([nm isEqualToString:@"vmask"]) { sl->s_vm = s; sl->l_vm = L; sl->p_vm = (uint8_t *)IOSurfaceGetBaseAddress(s); }
-            else if ([nm isEqualToString:@"amask"]) { sl->s_am = s; sl->l_am = L; sl->p_am = (uint8_t *)IOSurfaceGetBaseAddress(s); }
-            else { CFRelease(s); return 0; }
-            id obj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(cSurf, sel_registerName("objectWithIOSurface:"), s);
-            [inObjs addObject:obj];
-            [inIdx addObject:@(i)];
-        }
-        if (!sl->s_x || !sl->s_vm || !sl->s_am) return 0;
-        if (AG.d_mem > 0 && (!sl->s_em || (int)sl->l_em.channels != AG.d_mem)) return 0;
-        if ((int)sl->l_x.channels != AG.c_dim) return 0;
-
         sl->l_out = read_layout(outList[0]);
         if ((int)sl->l_out.channels != AG.n_out) return 0;
-        sl->s_out = make_surface(sl->l_out.bytes);
-        if (!sl->s_out) return 0;
-        sl->p_out = (uint8_t *)IOSurfaceGetBaseAddress(sl->s_out);
-        id outObj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(cSurf, sel_registerName("objectWithIOSurface:"), sl->s_out);
 
-        id req = ((id(*)(id, SEL, id, id, id, id, id, id, id, id))objc_msgSend)(
-            cReq, sel_registerName("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:sharedEvents:"),
-            inObjs, inIdx, @[outObj], @[@0], nil, nil, @0, nil);
-        if (!req) return 0;
+        int nbuf = (B > 1) ? 2 : 1;
+        for (int k = 0; k < nbuf; k++) {
+            AneBuf *ab = &sl->bufs[k];
+            NSMutableArray *inObjs = [NSMutableArray arrayWithCapacity:want_in];
+            NSMutableArray *inIdx  = [NSMutableArray arrayWithCapacity:want_in];
+            for (NSUInteger i = 0; i < inList.count; i++) {
+                NSDictionary *entry = inList[i];
+                NSString *nm = entry[@"Name"];
+                SurfLayout L = read_layout(entry);
+                IOSurfaceRef s = make_surface(L.bytes);
+                if (!s) return 0;
+                if ([nm isEqualToString:@"x"])          { ab->s_x  = s; sl->l_x  = L; ab->p_x  = (uint8_t *)IOSurfaceGetBaseAddress(s); }
+                else if ([nm isEqualToString:@"e_mem"]) { ab->s_em = s; sl->l_em = L; ab->p_em = (uint8_t *)IOSurfaceGetBaseAddress(s); }
+                else if ([nm isEqualToString:@"vmask"]) { ab->s_vm = s; sl->l_vm = L; ab->p_vm = (uint8_t *)IOSurfaceGetBaseAddress(s); }
+                else if ([nm isEqualToString:@"amask"]) { ab->s_am = s; sl->l_am = L; ab->p_am = (uint8_t *)IOSurfaceGetBaseAddress(s); }
+                else { CFRelease(s); return 0; }
+                id obj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(cSurf, sel_registerName("objectWithIOSurface:"), s);
+                [inObjs addObject:obj];
+                [inIdx addObject:@(i)];
+            }
+            if (!ab->s_x || !ab->s_vm || !ab->s_am) return 0;
+            if (AG.d_mem > 0 && (!ab->s_em || (int)sl->l_em.channels != AG.d_mem)) return 0;
+            if ((int)sl->l_x.channels != AG.c_dim) return 0;
 
-        err = nil;
-        BOOL mapped = ((BOOL(*)(id, SEL, id, id, BOOL, NSError **))objc_msgSend)(
-            AG.client, sel_registerName("mapIOSurfacesWithModel:request:cacheInference:error:"),
-            loaded, req, YES, &err);
-        if (!mapped) return 0;
+            ab->s_out = make_surface(sl->l_out.bytes);
+            if (!ab->s_out) return 0;
+            ab->p_out = (uint8_t *)IOSurfaceGetBaseAddress(ab->s_out);
+            id outObj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(cSurf, sel_registerName("objectWithIOSurface:"), ab->s_out);
+
+            id req = ((id(*)(id, SEL, id, id, id, id, id, id, id, id))objc_msgSend)(
+                cReq, sel_registerName("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:sharedEvents:"),
+                inObjs, inIdx, @[outObj], @[@0], nil, nil, @0, nil);
+            if (!req) return 0;
+
+            err = nil;
+            BOOL mapped = ((BOOL(*)(id, SEL, id, id, BOOL, NSError **))objc_msgSend)(
+                AG.client, sel_registerName("mapIOSurfacesWithModel:request:cacheInference:error:"),
+                loaded, req, YES, &err);
+            if (!mapped) return 0;
+            ab->request = req;
+        }
 
         ((BOOL(*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
             AG.client, sel_registerName("sessionHintWithModel:hint:options:report:error:"),
@@ -362,7 +378,7 @@ static int load_direct_slot(AneDirectSlot *sl, const char *mlmodelc_dir, int B) 
 
         sl->in_mem_model = model;
         sl->loaded_model = loaded;
-        sl->request = req;
+        sl->nbuf = nbuf;
         sl->B = B;
         AG.load_ms += ane_now_ms() - t0;
         return 1;
@@ -471,8 +487,14 @@ int ane_init(const char *model_dir, const char *mode, float custom_thresh,
         AG.engram = (const EngramRowQ8 *)m_eng; AG.engram_bytes = want_eng;
     }
 
-    int ok_load = preload_b16 ? load_direct_slot(&AG.b16, b16path, 16)
+    int ok_load = 0;
+    if (preload_b16 == 2) {
+        ok_load = load_direct_slot(&AG.b1, b1path, 1);
+        (void)load_direct_slot(&AG.b16, b16path, 16);
+    } else {
+        ok_load = preload_b16 ? load_direct_slot(&AG.b16, b16path, 16)
                               : load_direct_slot(&AG.b1,  b1path,  1);
+    }
     if (!ok_load) {
         munmap((void *)AG.emb, AG.emb_bytes);
         if (AG.canon)  munmap((void *)AG.canon,  AG.canon_bytes);
@@ -535,15 +557,17 @@ typedef struct {
     const AneWin *wins;
     int n_use;
     const AneDirectSlot *sl;
+    const AneBuf *ab;
 } PrepCtx;
 
 static void prep_win_fn(void *vctx, size_t b) {
     const PrepCtx *ctx = (const PrepCtx *)vctx;
     const AneDirectSlot *sl = ctx->sl;
+    const AneBuf *ab = ctx->ab;
     const int C = AG.c_dim;
-    uint16_t *x_dst  = (uint16_t *)(sl->p_x  + b * sl->l_x.batch_stride);
-    uint16_t *vm_dst = (uint16_t *)(sl->p_vm + b * sl->l_vm.batch_stride);
-    uint16_t *am_dst = (uint16_t *)(sl->p_am + b * sl->l_am.batch_stride);
+    uint16_t *x_dst  = (uint16_t *)(ab->p_x  + b * sl->l_x.batch_stride);
+    uint16_t *vm_dst = (uint16_t *)(ab->p_vm + b * sl->l_vm.batch_stride);
+    uint16_t *am_dst = (uint16_t *)(ab->p_am + b * sl->l_am.batch_stride);
     size_t x_ps = sl->l_x.plane_stride / 2;
     size_t am_rs = sl->l_am.row_stride / 2;
 
@@ -566,7 +590,7 @@ static void prep_win_fn(void *vctx, size_t b) {
 
     if ((int)b >= ctx->n_use) {
         memset(x_dst, 0, sl->l_x.batch_stride);
-        if (sl->p_em) memset(sl->p_em + b * sl->l_em.batch_stride, 0, sl->l_em.batch_stride);
+        if (ab->p_em) memset(ab->p_em + b * sl->l_em.batch_stride, 0, sl->l_em.batch_stride);
         memset(vm_dst, 0, ANE_W * 2);
         return;
     }
@@ -610,7 +634,7 @@ static void prep_win_fn(void *vctx, size_t b) {
 #endif
 
     /* v3 Bidirectional Multi-Head Engram Lookup + Prefetched NEON INT8->FP16 Gather + 8x8 Transpose */
-    if (sl->p_em && AG.d_mem == 64 && AG.canon && AG.engram) {
+    if (ab->p_em && AG.d_mem == 64 && AG.canon && AG.engram) {
         uint32_t cid[ANE_W];
         for (int t = 0; t < ANE_W; t++) {
             int32_t id = w->ids[t];
@@ -681,7 +705,7 @@ static void prep_win_fn(void *vctx, size_t b) {
 #endif
         }
 
-        uint16_t *em_dst = (uint16_t *)(sl->p_em + b * sl->l_em.batch_stride);
+        uint16_t *em_dst = (uint16_t *)(ab->p_em + b * sl->l_em.batch_stride);
         size_t em_ps = sl->l_em.plane_stride / 2;
 #if defined(__aarch64__)
         for (int t = 0; t < ANE_W; t += 8) {
@@ -713,7 +737,8 @@ static void ane_ensure_doc_lp(float **lp_ptr, size_t T) {
 /* Core pack + ANE execute + two-sided Conformal Cascade helper. */
 static int ane_eval_common(const AneDoc *docs, size_t ndoc,
                            float *doc_max, uint8_t *doc_has_direct, uint8_t *doc_has_defer,
-                           uint8_t *tok_flags, const size_t *doc_tok_off) {
+                           uint8_t *tok_flags, const size_t *doc_tok_off,
+                           float *doc_cat_max) {
     size_t total_tok = 0;
     for (size_t d = 0; d < ndoc; d++) total_tok += docs[d].n;
     if (total_tok == 0) return 1;
@@ -794,19 +819,44 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
     const size_t out_ps = sl->l_out.plane_stride / 2;
     int all_ok = 1;
 
-    for (size_t w0 = 0; w0 < nwin; w0 += (size_t)B) {
+    /* Double-buffered ANE pipelining: overlap CPU NEON prep(k+1) with ANE eval(k) when B>1! */
+    dispatch_group_t prep_grp = (sl->nbuf == 2) ? dispatch_group_create() : nil;
+    dispatch_queue_t prep_q   = (sl->nbuf == 2) ? dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0) : nil;
+    PrepCtx async_ctx = {0};
+    int async_pending = 0;
+
+    for (size_t w0 = 0, bidx = 0; w0 < nwin; w0 += (size_t)B, bidx++) {
         int n_use = (int)(nwin - w0 < (size_t)B ? nwin - w0 : (size_t)B);
+        int cur = (sl->nbuf == 2) ? (int)(bidx & 1) : 0;
+        const AneBuf *ab = &sl->bufs[cur];
 
         double tp0 = ane_now_ms();
-        PrepCtx pctx = { wins + w0, n_use, sl };
-        if (B > 1) dispatch_apply_f((size_t)B, DISPATCH_APPLY_AUTO, &pctx, prep_win_fn);
-        else prep_win_fn(&pctx, 0);
+        if (async_pending) {
+            dispatch_group_wait(prep_grp, DISPATCH_TIME_FOREVER);
+            async_pending = 0;
+        } else {
+            PrepCtx pctx = { wins + w0, n_use, sl, ab };
+            if (B > 1) dispatch_apply_f((size_t)B, DISPATCH_APPLY_AUTO, &pctx, prep_win_fn);
+            else prep_win_fn(&pctx, 0);
+        }
         double tp1 = ane_now_ms();
         AG.prep_ms += tp1 - tp0;
 
+        /* Kick off prep(k+1) into the alternate buffer concurrently with ANE pred(k)! */
+        if (sl->nbuf == 2 && w0 + (size_t)B < nwin) {
+            size_t wn = w0 + (size_t)B;
+            int n_nxt = (int)(nwin - wn < (size_t)B ? nwin - wn : (size_t)B);
+            async_ctx = (PrepCtx){ wins + wn, n_nxt, sl, &sl->bufs[cur ^ 1] };
+            async_pending = 1;
+            PrepCtx *actx_p = &async_ctx;
+            dispatch_group_async(prep_grp, prep_q, ^{
+                dispatch_apply_f((size_t)B, DISPATCH_APPLY_AUTO, actx_p, prep_win_fn);
+            });
+        }
+
         NSError *err = nil;
         BOOL ok = ((BOOL(*)(id, SEL, id, id, id, unsigned int, NSError **))objc_msgSend)(
-            AG.client, evalSel, sl->loaded_model, emptyOpts, sl->request, ANE_QOS, &err);
+            AG.client, evalSel, sl->loaded_model, emptyOpts, ab->request, ANE_QOS, &err);
         double tp2 = ane_now_ms();
         AG.pred_ms += tp2 - tp1;
         AG.calls++;
@@ -814,7 +864,7 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
 
         for (int bi = 0; bi < n_use; bi++) {
             size_t wi = w0 + (size_t)bi;
-            const uint16_t *ch_base = (const uint16_t *)(sl->p_out + (size_t)bi * sl->l_out.batch_stride);
+            const uint16_t *ch_base = (const uint16_t *)(ab->p_out + (size_t)bi * sl->l_out.batch_stride);
             for (size_t si = w_seg_st[wi]; si < w_seg_st[wi + 1]; si++) {
                 const AneSeg *sg = &segs[si];
                 size_t d = sg->doc_idx;
@@ -864,12 +914,26 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
                         float la;
                         /* Exact mathematical bound: logsumexp(32 vals) <= mx_pii + log(32) = mx_pii + 3.46574 */
                         float ub = (mx_pii + 3.46574f) - lg0;
-                        if (ub < thr) {
+                        if (ub < thr && !doc_cat_max) {
+                            la = ub;
+                        } else if (ub < -9.0f && doc_cat_max) {
                             la = ub;
                         } else {
                             float sum_pii = 0.0f;
                             for (int c = 1; c < ANE_NC; c++) sum_pii += expf(lgp[c] - mx_pii);
                             la = (mx_pii + logf(sum_pii)) - lg0;
+                            if (doc_cat_max) {
+                                float den = expf(lg0 - top1);
+                                float ex[ANE_NC];
+                                for (int c = 1; c < ANE_NC; c++) { ex[c] = expf(lgp[c] - top1); den += ex[c]; }
+                                float inv = 1.0f / den;
+                                float *cm = doc_cat_max + d * 8;
+                                for (int cat = 0; cat < 8; cat++) {
+                                    float pc = (ex[1 + 4 * cat] + ex[2 + 4 * cat] +
+                                                ex[3 + 4 * cat] + ex[4 + 4 * cat]) * inv;
+                                    if (pc > cm[cat]) cm[cat] = pc;
+                                }
+                            }
                         }
                         float mrg = top1 - top2;
                         tok_any[k] = la;
@@ -925,11 +989,14 @@ static int ane_eval_common(const AneDoc *docs, size_t ndoc,
         }
     }
 
+    if (async_pending) dispatch_group_wait(prep_grp, DISPATCH_TIME_FOREVER);
     free(w_seg_st); free(wins); free(segs);
     return all_ok;
 }
 
-void ane_screen_docs(const AneDoc *docs, size_t ndoc, uint8_t *flags_out, float *scores_out) {
+void ane_screen_docs_ex(const AneDoc *docs, size_t ndoc, uint8_t *flags_out,
+                        float *scores_out, float *cat_scores_out) {
+    if (cat_scores_out && ndoc > 0) memset(cat_scores_out, 0, ndoc * 8 * sizeof(float));
     if (!AG.ready || ndoc == 0) {
         for (size_t d = 0; d < ndoc; d++) {
             flags_out[d] = 1;
@@ -946,7 +1013,7 @@ void ane_screen_docs(const AneDoc *docs, size_t ndoc, uint8_t *flags_out, float 
     uint8_t *has_def = calloc(ndoc, 1);
     for (size_t d = 0; d < ndoc; d++) doc_max[d] = -1e9f;
 
-    if (!ane_eval_common(docs, ndoc, doc_max, has_dir, has_def, NULL, NULL)) {
+    if (!ane_eval_common(docs, ndoc, doc_max, has_dir, has_def, NULL, NULL, cat_scores_out)) {
         for (size_t d = 0; d < ndoc; d++) { doc_max[d] = 10.0f; has_def[d] = 1; }
     }
 
@@ -978,6 +1045,10 @@ void ane_screen_docs(const AneDoc *docs, size_t ndoc, uint8_t *flags_out, float 
     free(doc_max); free(has_dir); free(has_def);
 }
 
+void ane_screen_docs(const AneDoc *docs, size_t ndoc, uint8_t *flags_out, float *scores_out) {
+    ane_screen_docs_ex(docs, ndoc, flags_out, scores_out, NULL);
+}
+
 void ane_screen_slices(const AneDoc *docs, size_t ndoc, size_t pad_tok,
                        AneSlice **slices_out, size_t *nslices_out) {
     if (!AG.ready || ndoc == 0) {
@@ -1000,7 +1071,7 @@ void ane_screen_slices(const AneDoc *docs, size_t ndoc, size_t pad_tok,
     for (size_t d = 0; d < ndoc; d++) doc_max[d] = -1e9f;
     uint8_t *tok_flags = calloc(total_tok ? total_tok : 1, 1);
 
-    int ok = ane_eval_common(docs, ndoc, doc_max, has_dir, has_def, tok_flags, doc_off);
+    int ok = ane_eval_common(docs, ndoc, doc_max, has_dir, has_def, tok_flags, doc_off, NULL);
 
     size_t cap = ndoc + 64, ns = 0;
     AneSlice *out = malloc(cap * sizeof *out);
