@@ -9,7 +9,8 @@
  * Weights: ./model/{config.json,model.safetensors,o200k_base.tiktoken}
  *          (original-format checkpoint from HF openai/privacy-filter, original/)
  */
-#define _DEFAULT_SOURCE   /* glibc/musl: expose usleep, strncasecmp under -std=c11 */
+#define _GNU_SOURCE       /* glibc/musl: expose memmem, usleep, strncasecmp under -std=c11 */
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -23,8 +24,9 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/uio.h>
 #include <signal.h>
-#include <pthread.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -40,19 +42,23 @@
 #define HAVE_SDOT 1                /* --int8 expert GEMMs on NEON SDOT */
 #endif
 #endif
-#if defined(HAVE_SME) && defined(__APPLE__)
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <dispatch/dispatch.h>
 #elif defined(HAVE_SME) && defined(__linux__)
 #include <sys/auxv.h>
 #ifndef HWCAP2_SME2
 #define HWCAP2_SME2 (1UL << 37)
 #endif
 #endif
-#if defined(__APPLE__)
-#include <dispatch/dispatch.h>
-#endif
 
 #include "unicode_tables.h"
+#if defined(PF_METAL)
+#include "pf_metal.h"
+#endif
+#if defined(PF_ANE)
+#include "pf_ane.h"
+#endif
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_BF16) && !defined(PF_NO_BFDOT)
 #define DOT_X(xf, xh, w, n)            dot_bfx(xh, w, n)
@@ -91,16 +97,26 @@
 #define QK_SCALE     0.35355339059327379f /* 64^-0.25 */
 #define NEG_INF      (-1e9f)
 #ifndef MOE_B
-#define MOE_B  16    /* tokens per expert block */
+#define MOE_B  16    /* tokens per BFDOT expert block */
 #endif
-#define DB     16    /* tokens per SME block (dense projections, attention) */
-#define KW     (DB + 2 * BAND)   /* widest union key window of one SME block */
+#define MOE_B_SME 32 /* tokens per SME2/int8 expert block (L1d-resident + 2x2 ZA tiles) */
+#define DB     32    /* tokens per SME dense block (QKV, Out, Router) */
+#define AT_DB  16    /* tokens per SME attention sub-block (keeps union key window tight) */
+#define KW     (AT_DB + 2 * BAND) /* widest union key window of one attention sub-block */
 #define Q8_FIRST 2   /* --int8 quantizes the experts of layers >= this (see q8_pack) */
 
 static float g_skip_beta = 0.0f;   /* --skip-beta: dynamic expert skipping */
 static int   g_ff = FF;            /* expert intermediate width; < FF after --trim */
 static double (*g_calib)[NE][FF];  /* --calib: per-neuron sum of gate * |swiglu out| */
 static int    g_q8;                /* int8 expert weights and activations (layers >= Q8_FIRST) */
+static int    g_metal;             /* 1 when running on custom Metal GPU backend */
+static int    g_hetero;            /* 1 when running Metal GPU + CPU SME2 concurrently */
+static int    g_ane;               /* 1 when ANE fast-path PII screener is active */
+static pthread_mutex_t g_ane_mu = PTHREAD_MUTEX_INITIALIZER;
+static int    g_no_cache;          /* --no-cache / PF_NO_CACHE=1 */
+static uint64_t g_trim_hash;       /* FNV1a hash of --trim mask bits (0 if untrimmed) */
+static uint8_t  g_trim_bits[NL * NE * FF / 8];
+static int      g_has_trim;
 static pthread_mutex_t g_calib_mu = PTHREAD_MUTEX_INITIALIZER;
 static const char *CAT[NCAT] = {"account_number","private_address","private_date",
     "private_email","private_person","private_phone","private_url","secret"};
@@ -375,16 +391,57 @@ static void moe_gemm(const bf16 *w, const bf16 *const *xs, float *const *ys,
 #endif
 #include <arm_sme.h>
 
-/* SME2 expert GEMM: y[MP][N] = x * W, fp32 rows of stride N.
- * x packed [K/2][MP][2], W packed [K/2][N][2] (k-pair interleaved bf16) so one
- * BFMOPA consumes 16 tokens x 16 outputs x 2 k. One token tile x four column
- * tiles per pass; MP % 16 == 0, K even, N % 16 == 0. Runs in streaming mode,
- * where NEON is unavailable, so callers do bias/activation outside. */
+/* SME2 GEMM: y[MP][N] = x * W, fp32 rows of stride N.
+ * x packed [K/2][MP][2], W packed [K/2][N][2] (k-pair interleaved bf16).
+ * Uses 2x2 (32x32) ZA tiles whenever MP >= 32 and N >= 32 (4 loads per 4 MOPAs,
+ * 2x weight reuse), falling back to 16x64 / 16x16 on remainder tiles. */
 __arm_locally_streaming __arm_new("za")
 static void sme_gemm(const bf16 *xp, int MP, const bf16 *wp, float *y, int K, int N) {
     const svbool_t pt = svptrue_b16(), p32 = svptrue_b32();
     const svcount_t pc = svptrue_c16();
-    for (int t0 = 0; t0 < MP; t0 += 16) {
+    int t0 = 0;
+    for (; t0 + 32 <= MP; t0 += 32) {
+        int n0 = 0;
+        for (; n0 + 32 <= N; n0 += 32) {
+            svzero_za();
+            const bf16 *a = xp + t0 * 2, *b = wp + n0 * 2;
+            for (int p = 0; p < K / 2; p++, a += MP * 2, b += N * 2) {
+                svbfloat16x2_t va = svld1_bf16_x2(pc, (const bfloat16_t *)a);
+                svbfloat16x2_t vb = svld1_bf16_x2(pc, (const bfloat16_t *)b);
+                svbfloat16_t a0 = svget2(va, 0), a1 = svget2(va, 1);
+                svbfloat16_t b0 = svget2(vb, 0), b1 = svget2(vb, 1);
+                svmopa_za32_bf16_m(0, pt, pt, a0, b0);
+                svmopa_za32_bf16_m(1, pt, pt, a0, b1);
+                svmopa_za32_bf16_m(2, pt, pt, a1, b0);
+                svmopa_za32_bf16_m(3, pt, pt, a1, b1);
+            }
+            for (int r = 0; r < 16; r++) {
+                float *o0 = y + (size_t)(t0 + r) * N + n0;
+                float *o1 = y + (size_t)(t0 + 16 + r) * N + n0;
+                svst1_f32(p32, o0,      svread_hor_za32_f32_m(svundef_f32(), p32, 0, r));
+                svst1_f32(p32, o0 + 16, svread_hor_za32_f32_m(svundef_f32(), p32, 1, r));
+                svst1_f32(p32, o1,      svread_hor_za32_f32_m(svundef_f32(), p32, 2, r));
+                svst1_f32(p32, o1 + 16, svread_hor_za32_f32_m(svundef_f32(), p32, 3, r));
+            }
+        }
+        for (; n0 < N; n0 += 16) {
+            svzero_za();
+            const bf16 *a = xp + t0 * 2, *b = wp + n0 * 2;
+            for (int p = 0; p < K / 2; p++, a += MP * 2, b += N * 2) {
+                svbfloat16x2_t va = svld1_bf16_x2(pc, (const bfloat16_t *)a);
+                svbfloat16_t vb = svld1_bf16(pt, (const bfloat16_t *)b);
+                svmopa_za32_bf16_m(0, pt, pt, svget2(va, 0), vb);
+                svmopa_za32_bf16_m(1, pt, pt, svget2(va, 1), vb);
+            }
+            for (int r = 0; r < 16; r++) {
+                svst1_f32(p32, y + (size_t)(t0 + r) * N + n0,
+                          svread_hor_za32_f32_m(svundef_f32(), p32, 0, r));
+                svst1_f32(p32, y + (size_t)(t0 + 16 + r) * N + n0,
+                          svread_hor_za32_f32_m(svundef_f32(), p32, 1, r));
+            }
+        }
+    }
+    for (; t0 < MP; t0 += 16) {
         int n0 = 0;
         for (; n0 + 64 <= N; n0 += 64) {
             svzero_za();
@@ -419,13 +476,54 @@ static void sme_gemm(const bf16 *xp, int MP, const bf16 *wp, float *y, int K, in
 }
 
 /* int8 expert GEMM (--int8): y[MP][N] = x * W, int32 rows of stride N.
- * x [K/4][MP][4], W [K/4][N][4]: one SMOPA consumes 16 tokens x 16 outputs x
- * 4 k, exact int32 accumulation. Same tiling as sme_gemm. */
+ * x [K/4][MP][4], W [K/4][N][4]: 2x2 (32x32) ZA tiles when MP >= 32. */
 __arm_locally_streaming __arm_new("za")
 static void sme_gemm_s8(const int8_t *xp, int MP, const int8_t *wp, int32_t *y, int K, int N) {
     const svbool_t p8 = svptrue_b8(), p32 = svptrue_b32();
     const svcount_t pc = svptrue_c8();
-    for (int t0 = 0; t0 < MP; t0 += 16) {
+    int t0 = 0;
+    for (; t0 + 32 <= MP; t0 += 32) {
+        int n0 = 0;
+        for (; n0 + 32 <= N; n0 += 32) {
+            svzero_za();
+            const int8_t *a = xp + t0 * 4, *b = wp + n0 * 4;
+            for (int p = 0; p < K / 4; p++, a += MP * 4, b += N * 4) {
+                svint8x2_t va = svld1_s8_x2(pc, a);
+                svint8x2_t vb = svld1_s8_x2(pc, b);
+                svint8_t a0 = svget2(va, 0), a1 = svget2(va, 1);
+                svint8_t b0 = svget2(vb, 0), b1 = svget2(vb, 1);
+                svmopa_za32_s8_m(0, p8, p8, a0, b0);
+                svmopa_za32_s8_m(1, p8, p8, a0, b1);
+                svmopa_za32_s8_m(2, p8, p8, a1, b0);
+                svmopa_za32_s8_m(3, p8, p8, a1, b1);
+            }
+            for (int r = 0; r < 16; r++) {
+                int32_t *o0 = y + (size_t)(t0 + r) * N + n0;
+                int32_t *o1 = y + (size_t)(t0 + 16 + r) * N + n0;
+                svst1_s32(p32, o0,      svread_hor_za32_s32_m(svundef_s32(), p32, 0, r));
+                svst1_s32(p32, o0 + 16, svread_hor_za32_s32_m(svundef_s32(), p32, 1, r));
+                svst1_s32(p32, o1,      svread_hor_za32_s32_m(svundef_s32(), p32, 2, r));
+                svst1_s32(p32, o1 + 16, svread_hor_za32_s32_m(svundef_s32(), p32, 3, r));
+            }
+        }
+        for (; n0 < N; n0 += 16) {
+            svzero_za();
+            const int8_t *a = xp + t0 * 4, *b = wp + n0 * 4;
+            for (int p = 0; p < K / 4; p++, a += MP * 4, b += N * 4) {
+                svint8x2_t va = svld1_s8_x2(pc, a);
+                svint8_t vb = svld1_s8(p8, b);
+                svmopa_za32_s8_m(0, p8, p8, svget2(va, 0), vb);
+                svmopa_za32_s8_m(1, p8, p8, svget2(va, 1), vb);
+            }
+            for (int r = 0; r < 16; r++) {
+                svst1_s32(p32, y + (size_t)(t0 + r) * N + n0,
+                          svread_hor_za32_s32_m(svundef_s32(), p32, 0, r));
+                svst1_s32(p32, y + (size_t)(t0 + 16 + r) * N + n0,
+                          svread_hor_za32_s32_m(svundef_s32(), p32, 1, r));
+            }
+        }
+    }
+    for (; t0 < MP; t0 += 16) {
         int n0 = 0;
         for (; n0 + 64 <= N; n0 += 64) {
             svzero_za();
@@ -458,36 +556,54 @@ static void sme_gemm_s8(const int8_t *xp, int MP, const int8_t *wp, int32_t *y, 
     }
 }
 
-/* fp32 FMOPA GEMM for attention (which stays fp32, like the reference):
- * y[MP][N] (row stride ldy) = sum_k a[k] (x) b[k]; row k of a (stride lda)
- * holds the MP output rows' k-th values, row k of b (stride ldb) the N
- * columns'. MP % 16 == 0, N % 16 == 0. Four column tiles per pass when
- * N >= 64, four row tiles when N == 16 (the K Q^T shape). */
+/* fp32 FMOPA GEMM for attention: y[MP][N] = sum_k a[k] (x) b[k].
+ * Uses 2x2 (32x32) ZA tiles whenever MP >= 32 and N >= 32 (optimal for GQA 7:1
+ * batched K Q^T [nkp x 112] and P V [112 x 64]). */
 __arm_locally_streaming __arm_new("za")
 static void sme_gemm_f32(const float *a, int lda, int MP, const float *b, int ldb,
                          float *y, int ldy, int K, int N) {
     const svbool_t p32 = svptrue_b32();
     const svcount_t pc = svptrue_c32();
     int t0 = 0;
-    if (N == 16)
-        for (; t0 + 64 <= MP; t0 += 64) {
+    for (; t0 + 32 <= MP; t0 += 32) {
+        int n0 = 0;
+        for (; n0 + 32 <= N; n0 += 32) {
             svzero_za();
             for (int k = 0; k < K; k++) {
-                svfloat32x4_t va = svld1_f32_x4(pc, a + (size_t)k * lda + t0);
-                svfloat32_t vb = svld1_f32(p32, b + (size_t)k * ldb);
-                svmopa_za32_f32_m(0, p32, p32, svget4(va, 0), vb);
-                svmopa_za32_f32_m(1, p32, p32, svget4(va, 1), vb);
-                svmopa_za32_f32_m(2, p32, p32, svget4(va, 2), vb);
-                svmopa_za32_f32_m(3, p32, p32, svget4(va, 3), vb);
+                svfloat32x2_t va = svld1_f32_x2(pc, a + (size_t)k * lda + t0);
+                svfloat32x2_t vb = svld1_f32_x2(pc, b + (size_t)k * ldb + n0);
+                svfloat32_t a0 = svget2(va, 0), a1 = svget2(va, 1);
+                svfloat32_t b0 = svget2(vb, 0), b1 = svget2(vb, 1);
+                svmopa_za32_f32_m(0, p32, p32, a0, b0);
+                svmopa_za32_f32_m(1, p32, p32, a0, b1);
+                svmopa_za32_f32_m(2, p32, p32, a1, b0);
+                svmopa_za32_f32_m(3, p32, p32, a1, b1);
             }
             for (int r = 0; r < 16; r++) {
-                float *o = y + (size_t)(t0 + r) * ldy;
-                svst1_f32(p32, o,            svread_hor_za32_f32_m(svundef_f32(), p32, 0, r));
-                svst1_f32(p32, o + 16 * ldy, svread_hor_za32_f32_m(svundef_f32(), p32, 1, r));
-                svst1_f32(p32, o + 32 * ldy, svread_hor_za32_f32_m(svundef_f32(), p32, 2, r));
-                svst1_f32(p32, o + 48 * ldy, svread_hor_za32_f32_m(svundef_f32(), p32, 3, r));
+                float *o0 = y + (size_t)(t0 + r) * ldy + n0;
+                float *o1 = y + (size_t)(t0 + 16 + r) * ldy + n0;
+                svst1_f32(p32, o0,      svread_hor_za32_f32_m(svundef_f32(), p32, 0, r));
+                svst1_f32(p32, o0 + 16, svread_hor_za32_f32_m(svundef_f32(), p32, 1, r));
+                svst1_f32(p32, o1,      svread_hor_za32_f32_m(svundef_f32(), p32, 2, r));
+                svst1_f32(p32, o1 + 16, svread_hor_za32_f32_m(svundef_f32(), p32, 3, r));
             }
         }
+        for (; n0 < N; n0 += 16) {
+            svzero_za();
+            for (int k = 0; k < K; k++) {
+                svfloat32x2_t va = svld1_f32_x2(pc, a + (size_t)k * lda + t0);
+                svfloat32_t vb = svld1_f32(p32, b + (size_t)k * ldb + n0);
+                svmopa_za32_f32_m(0, p32, p32, svget2(va, 0), vb);
+                svmopa_za32_f32_m(1, p32, p32, svget2(va, 1), vb);
+            }
+            for (int r = 0; r < 16; r++) {
+                svst1_f32(p32, y + (size_t)(t0 + r) * ldy + n0,
+                          svread_hor_za32_f32_m(svundef_f32(), p32, 0, r));
+                svst1_f32(p32, y + (size_t)(t0 + 16 + r) * ldy + n0,
+                          svread_hor_za32_f32_m(svundef_f32(), p32, 1, r));
+            }
+        }
+    }
     for (; t0 < MP; t0 += 16) {
         int n0 = 0;
         for (; n0 + 64 <= N; n0 += 64) {
@@ -555,15 +671,39 @@ static void pack_omajor(const bf16 *w, int N, int K, bf16 *d) {
             memcpy(&d32[(size_t)p * N + o], w + (size_t)o * K + 2 * p, 4);
 }
 
-/* m bf16 rows of n -> [n/2][MP][2], rows m..MP zero-padded */
+/* NEON 4x4 uint32 transpose helper: packs 4 rows of 4 uint32 (each = 2 bf16 or 4 int8)
+ * into transposed [k][MP] layout without strided scalar writes. */
+static inline void tr4x4_u32(const uint32_t *r0, const uint32_t *r1,
+                             const uint32_t *r2, const uint32_t *r3,
+                             uint32_t *d, size_t stride) {
+    uint32x4_t a0 = vld1q_u32(r0), a1 = vld1q_u32(r1);
+    uint32x4_t a2 = vld1q_u32(r2), a3 = vld1q_u32(r3);
+    uint32x4_t t0 = vtrn1q_u32(a0, a1), t1 = vtrn2q_u32(a0, a1);
+    uint32x4_t t2 = vtrn1q_u32(a2, a3), t3 = vtrn2q_u32(a2, a3);
+    vst1q_u32(d,              vcombine_u32(vget_low_u32(t0), vget_low_u32(t2)));
+    vst1q_u32(d + stride,     vcombine_u32(vget_low_u32(t1), vget_low_u32(t3)));
+    vst1q_u32(d + 2 * stride, vcombine_u32(vget_high_u32(t0), vget_high_u32(t2)));
+    vst1q_u32(d + 3 * stride, vcombine_u32(vget_high_u32(t1), vget_high_u32(t3)));
+}
+
+/* m bf16 rows of n -> [n/2][MP][2], rows m..MP zero-padded (NEON 4x4 tiled) */
 static void pack_rows(const bf16 *const *rows, int m, int MP, int n, bf16 *d) {
+    static const uint32_t zero_row[QD / 2] = {0};
     uint32_t *d32 = (uint32_t *)d;
-    for (int i = 0; i < MP; i++) {
-        if (i < m) {
-            const uint32_t *r = (const uint32_t *)rows[i];
-            for (int p = 0; p < n / 2; p++) d32[(size_t)p * MP + i] = r[p];
-        } else {
-            for (int p = 0; p < n / 2; p++) d32[(size_t)p * MP + i] = 0;
+    const int np = n / 2;
+    for (int i = 0; i < MP; i += 4) {
+        const uint32_t *r0 = (i     < m) ? (const uint32_t *)rows[i]     : zero_row;
+        const uint32_t *r1 = (i + 1 < m) ? (const uint32_t *)rows[i + 1] : zero_row;
+        const uint32_t *r2 = (i + 2 < m) ? (const uint32_t *)rows[i + 2] : zero_row;
+        const uint32_t *r3 = (i + 3 < m) ? (const uint32_t *)rows[i + 3] : zero_row;
+        int p = 0;
+        for (; p + 4 <= np; p += 4)
+            tr4x4_u32(r0 + p, r1 + p, r2 + p, r3 + p, d32 + (size_t)p * MP + i, (size_t)MP);
+        for (; p < np; p++) {
+            d32[(size_t)p * MP + i]     = r0[p];
+            d32[(size_t)p * MP + i + 1] = r1[p];
+            d32[(size_t)p * MP + i + 2] = r2[p];
+            d32[(size_t)p * MP + i + 3] = r3[p];
         }
     }
 }
@@ -632,27 +772,31 @@ static void spawn(void *(*fn)(void *), void *arg, int detached) {
     pthread_attr_destroy(&at);
 }
 
-#if !defined(__APPLE__) || defined(PF_POOL)
-/* portable pthread worker pool (Linux/Graviton; libdispatch is Apple-only) */
+/* P-core-only pthread worker pool (8 MiB stacks, QOS_CLASS_USER_INTERACTIVE on
+ * Apple Silicon so E-cores don't cause barrier stragglers or SME contention;
+ * caller thread also participates to avoid wake latency on short dispatches). */
 #include <stdatomic.h>
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t go, done;
     void (*fn)(void *, size_t); void *ctx;
     size_t n; _Atomic size_t next;
-    int epoch, running, nthreads, started;
+    int epoch, running, nworkers, started;
 } PP = { .mu = PTHREAD_MUTEX_INITIALIZER,
          .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
 
 static void *pp_worker(void *arg) {
     (void)arg;
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     int seen = 0;
     for (;;) {
         pthread_mutex_lock(&PP.mu);
         while (PP.epoch == seen) pthread_cond_wait(&PP.go, &PP.mu);
         seen = PP.epoch;
         pthread_mutex_unlock(&PP.mu);
-        for (size_t i; (i = atomic_fetch_add(&PP.next, 1)) < PP.n; )
+        for (size_t i; (i = atomic_fetch_add_explicit(&PP.next, 1, memory_order_relaxed)) < PP.n; )
             PP.fn(PP.ctx, i);
         pthread_mutex_lock(&PP.mu);
         if (--PP.running == 0) pthread_cond_signal(&PP.done);
@@ -662,53 +806,83 @@ static void *pp_worker(void *arg) {
 }
 
 static void pool_pfor(size_t n, void (*fn)(void *, size_t), void *ctx) {
+    if (n <= 1) { if (n == 1) fn(ctx, 0); return; }
     if (!PP.started) {
-        long nc = sysconf(_SC_NPROCESSORS_ONLN);
-        PP.nthreads = nc < 1 ? 1 : (nc > 64 ? 64 : (int)nc);
-        for (int i = 0; i < PP.nthreads; i++)
+        int nth = 0;
+        const char *env = getenv("PF_THREADS");
+        if (env && *env) nth = atoi(env);
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (nth <= 0) {
+            size_t sz = sizeof nth;
+            if (sysctlbyname("hw.perflevel0.physicalcpu", &nth, &sz, NULL, 0) != 0 || nth <= 0)
+                nth = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        }
+#else
+        if (nth <= 0) nth = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+        if (nth < 1) nth = 1;
+        if (nth > 64) nth = 64;
+        PP.nworkers = nth - 1;
+        for (int i = 0; i < PP.nworkers; i++)
             spawn(pp_worker, NULL, 1);
         PP.started = 1;
     }
+    if (PP.nworkers == 0) { for (size_t i = 0; i < n; i++) fn(ctx, i); return; }
     pthread_mutex_lock(&PP.mu);
     PP.fn = fn; PP.ctx = ctx; PP.n = n;
-    atomic_store(&PP.next, 0);
-    PP.running = PP.nthreads;
+    atomic_store_explicit(&PP.next, 0, memory_order_relaxed);
+    PP.running = PP.nworkers;
     PP.epoch++;
     pthread_cond_broadcast(&PP.go);
+    pthread_mutex_unlock(&PP.mu);
+    for (size_t i; (i = atomic_fetch_add_explicit(&PP.next, 1, memory_order_relaxed)) < n; )
+        fn(ctx, i);
+    pthread_mutex_lock(&PP.mu);
     while (PP.running) pthread_cond_wait(&PP.done, &PP.mu);
     pthread_mutex_unlock(&PP.mu);
 }
-#endif
 
 static void pfor(size_t n, void (*fn)(void *, size_t), void *ctx) {
     if (pf_serial < 0) pf_serial = getenv("PF_SERIAL") != NULL;
     if (!pf_serial) {
-#if defined(__APPLE__) && !defined(PF_POOL)
-        dispatch_apply_f(n, DISPATCH_APPLY_AUTO, ctx, fn);
-#else
-        pool_pfor(n, fn, ctx);
+#if defined(__APPLE__)
+        static int use_pool = -1;
+        if (use_pool < 0) { const char *e = getenv("PF_THREADS"); use_pool = (e && *e) ? 1 : 0; }
+        if (!use_pool) { dispatch_apply_f(n, DISPATCH_APPLY_AUTO, ctx, fn); return; }
 #endif
+        pool_pfor(n, fn, ctx);
         return;
     }
     for (size_t i = 0; i < n; i++) fn(ctx, i);
 }
 
 /* ------------------------------------------------------------- safetensors */
+static void    *st_mmap;   /* page-aligned mmap base of model.safetensors */
 static uint8_t *st_base;   /* start of tensor data area */
 static char    *st_hdr;    /* JSON header (NUL-terminated copy) */
 static size_t  st_size;
+static int64_t st_mtime_sec;
 
 #define TOUCH_CHUNK (8u << 20)
+typedef struct { const uint8_t *base; size_t len; } TouchCtx;
 static void touch_pages(void *ctx, size_t i) {
-    volatile const uint8_t *p = (const uint8_t *)ctx + i * TOUCH_CHUNK;
-    size_t n = st_size - i * TOUCH_CHUNK;
+    const TouchCtx *tc = (const TouchCtx *)ctx;
+    volatile const uint8_t *p = tc->base + i * TOUCH_CHUNK;
+    size_t n = tc->len - i * TOUCH_CHUNK;
     if (n > TOUCH_CHUNK) n = TOUCH_CHUNK;
     volatile uint8_t s = 0;
     for (size_t o = 0; o < n; o += 16384) s ^= p[o];
     (void)s;
 }
+static void touch_mem(void *m, size_t len, int do_mlock) {
+    madvise(m, len, MADV_WILLNEED);
+    TouchCtx tc = { (const uint8_t *)m, len };
+    pfor((len + TOUCH_CHUNK - 1) / TOUCH_CHUNK, touch_pages, &tc);
+    if (do_mlock) mlock(m, len);   /* best-effort pin; matters for long-running use */
+}
 
-static void st_open(const char *path) {
+static void st_open(const char *path, int eager) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) die("cannot open model.safetensors");
     struct stat sb; fstat(fd, &sb);
@@ -720,11 +894,11 @@ static void st_open(const char *path) {
     st_hdr = malloc(hlen + 1);
     memcpy(st_hdr, (uint8_t *)m + 8, hlen);
     st_hdr[hlen] = 0;
+    st_mmap = m;
     st_base = (uint8_t *)m + 8 + hlen;
     st_size = (size_t)sb.st_size;
-    madvise(m, st_size, MADV_WILLNEED);
-    pfor((st_size + TOUCH_CHUNK - 1) / TOUCH_CHUNK, touch_pages, m);
-    mlock(m, st_size);   /* best-effort pin; matters for long-running use */
+    st_mtime_sec = (int64_t)sb.st_mtime;
+    if (eager) touch_mem(m, st_size, 1);
 }
 
 /* find tensor by name; verify dtype/element count; return pointer */
@@ -765,10 +939,10 @@ static struct {
     bf16 *fnorm, *unemb;               /* [D], [NC][D] */
 } M;
 
-static void model_load(const char *dir) {
+static void model_load(const char *dir, int eager) {
     char path[1024];
     snprintf(path, sizeof path, "%s/model.safetensors", dir);
-    st_open(path);
+    st_open(path, eager);
     M.emb   = st_get("embedding.weight", "BF16", (size_t)VOCAB * D);
     M.fnorm = st_get("norm.scale", "BF16", D);
     M.unemb = st_get("unembedding.weight", "BF16", (size_t)NC * D);
@@ -794,19 +968,32 @@ static void model_load(const char *dir) {
     }
 }
 
+static uint64_t fnv1a_raw(const uint8_t *s, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 0x100000001b3ULL; }
+    return h;
+}
+
 /* --trim: keep g_ff of the FF intermediate neurons of every expert, re-packing
  * the expert weights densely so the MoE GEMMs shrink by g_ff/FF. Mask file:
  * "PFTRIM1\0", u32 width, then NL*NE*FF keep bits (LSB first), built by trim.py. */
-static void trim_load(const char *path) {
+static void trim_read_mask(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open --trim mask");
-    static uint8_t bits[NL * NE * FF / 8];
     char magic[8]; uint32_t w = 0;
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "PFTRIM1", 8) ||
-        fread(&w, 4, 1, f) != 1 || fread(bits, 1, sizeof bits, f) != sizeof bits || fgetc(f) != EOF)
+        fread(&w, 4, 1, f) != 1 || fread(g_trim_bits, 1, sizeof g_trim_bits, f) != sizeof g_trim_bits || fgetc(f) != EOF)
         die("bad --trim mask file");
     fclose(f);
     if (w == 0 || w > FF || w % 8) die("--trim width must be a multiple of 8 in 8..640");
+    g_ff = (int)w;
+    g_trim_hash = fnv1a_raw(g_trim_bits, sizeof g_trim_bits);
+    g_has_trim = 1;
+}
+
+static void trim_apply(void) {
+    if (!g_has_trim) return;
+    uint32_t w = (uint32_t)g_ff;
     for (int l = 0; l < NL; l++) {
         Layer *y = &M.L[l];
         bf16 *w1 = malloc((size_t)NE * D * 2 * w * 2), *b1 = malloc((size_t)NE * 2 * w * 2);
@@ -816,7 +1003,7 @@ static void trim_load(const char *path) {
             int idx[FF], n = 0;
             for (int j = 0; j < FF; j++) {
                 size_t b = ((size_t)l * NE + e) * FF + j;
-                if (bits[b >> 3] >> (b & 7) & 1) idx[n++] = j;
+                if (g_trim_bits[b >> 3] >> (b & 7) & 1) idx[n++] = j;
             }
             if (n != (int)w) die("--trim mask: kept-neuron count differs from width");
             const bf16 *s1 = y->w1 + (size_t)e * D * 2 * FF, *sb = y->b1 + (size_t)e * 2 * FF;
@@ -834,7 +1021,6 @@ static void trim_load(const char *path) {
         }
         y->w1 = w1; y->b1 = b1; y->w2 = w2;
     }
-    g_ff = (int)w;
 }
 
 static void unpin(const void *p, size_t n) {
@@ -963,18 +1149,188 @@ static void q8_expert(void *ctx, size_t i) {
     q8_mat(y->w1 + e * D * 2 * W, D, 2 * W, g_w8[l][0] + e * D * 2 * W, g_s8[l][0] + e * 2 * W);
     q8_mat(y->w2 + e * W * D,     W, D,     g_w8[l][1] + e * W * D,     g_s8[l][1] + e * D);
 }
+static void q8_pack_into(void) {
+    const size_t W = (size_t)g_ff;
+    pfor((size_t)(NL - Q8_FIRST) * NE, q8_expert, NULL);
+    for (int l = Q8_FIRST; l < NL; l++) {
+        Layer *y = &M.L[l];
+        if (W != FF) { if (!g_metal) { free(y->w1); free(y->w2); } }
+        else if (!g_metal) { unpin(y->w1, NE * D * 2 * W * 2); unpin(y->w2, NE * W * D * 2); }
+        y->w1 = y->w2 = NULL;
+    }
+}
 static void q8_pack(void) {
     const size_t W = (size_t)g_ff;
     for (int l = Q8_FIRST; l < NL; l++)
         if (!(g_w8[l][0] = malloc(NE * D * 2 * W)) || !(g_w8[l][1] = malloc(NE * W * D)) ||
             !(g_s8[l][0] = malloc(NE * 2 * W * 4)) || !(g_s8[l][1] = malloc(NE * D * 4)))
             die("out of memory");
-    pfor((size_t)(NL - Q8_FIRST) * NE, q8_expert, NULL);
-    for (int l = Q8_FIRST; l < NL; l++) {
-        Layer *y = &M.L[l];
-        if (W != FF) { free(y->w1); free(y->w2); }   /* trim_load's copies */
-        else { unpin(y->w1, NE * D * 2 * W * 2); unpin(y->w2, NE * W * D * 2); }
-        y->w1 = y->w2 = NULL;
+    q8_pack_into();
+}
+
+/* Pre-packed weight cache: mmap'd directly into packed SME / int8 layout,
+ * skipping runtime FWHT + quantization + k-pair repacking on every launch. */
+typedef struct {
+    char     magic[8];     /* "PFWC0001" */
+    uint64_t src_size;
+    int64_t  src_mtime;
+    uint64_t trim_hash;
+    uint32_t flags;        /* bit0: sme, bit1: q8, bit2: trim, bits 8..15: Q8_FIRST */
+    uint32_t ff;
+    uint64_t total_bytes;
+} WCacheHdr;
+
+static size_t al64(size_t n) { return (n + 63u) & ~(size_t)63u; }
+
+/* Compute total cache size and (if base != NULL) bind packed tensor pointers.
+ * When bind_layer_w is set, also binds M.L[l].w1/w2/b1 (cache-hit path); on
+ * cache-miss, leaves M.L[l].w1/w2 pointing at raw safetensors until packed. */
+static size_t wcache_layout(uint8_t *base, int want_sme, int want_q8, int has_trim, int bind_layer_w) {
+    const size_t W = (size_t)g_ff;
+    size_t off = al64(sizeof(WCacheHdr));
+#define TAKE(ptr, type, bytes) do { \
+        if (base) (ptr) = (type *)(base + off); \
+        off += al64(bytes); \
+    } while (0)
+    if (has_trim) {
+        for (int l = 0; l < NL; l++) {
+            bf16 *p = NULL;
+            TAKE(p, bf16, (size_t)NE * 2 * W * 2);
+            if (base && bind_layer_w) M.L[l].b1 = p;
+        }
+    }
+#if defined(HAVE_SME)
+    if (want_sme) {
+        const int nl = want_q8 ? Q8_FIRST : NL;
+        for (int l = 0; l < NL; l++) {
+            TAKE(M.L[l].qkv_p,  bf16, (size_t)QKVD * D * 2);
+            TAKE(M.L[l].out_p,  bf16, (size_t)D * QD * 2);
+            TAKE(M.L[l].gate_p, bf16, (size_t)NE * D * 2);
+        }
+        for (int l = 0; l < nl; l++) {
+            TAKE(g_pk[l][0], bf16, (size_t)NE * D * 2 * W * 2);
+            TAKE(g_pk[l][1], bf16, (size_t)NE * W * D * 2);
+            if (base && bind_layer_w) { M.L[l].w1 = g_pk[l][0]; M.L[l].w2 = g_pk[l][1]; }
+        }
+    }
+#else
+    (void)want_sme; (void)bind_layer_w;
+#endif
+    if (want_q8) {
+        for (int l = Q8_FIRST; l < NL; l++) {
+            TAKE(g_w8[l][0], int8_t, (size_t)NE * D * 2 * W);
+            TAKE(g_w8[l][1], int8_t, (size_t)NE * W * D);
+            TAKE(g_s8[l][0], float,  (size_t)NE * 2 * W * 4);
+            TAKE(g_s8[l][1], float,  (size_t)NE * D * 4);
+            if (base && bind_layer_w) { M.L[l].w1 = M.L[l].w2 = NULL; }
+        }
+    }
+#undef TAKE
+    return off;
+}
+
+static void write_all(int fd, const uint8_t *p, size_t n) {
+    while (n > 0) {
+        size_t chunk = n > (64u << 20) ? (64u << 20) : n;
+        ssize_t w = write(fd, p, chunk);
+        if (w <= 0) return;
+        p += (size_t)w; n -= (size_t)w;
+    }
+}
+
+static void weights_prepare(const char *dir, int exact, int eager) {
+    int want_sme = !exact && sme2_usable();
+    int want_q8 = g_q8;
+    int use_cache = !g_no_cache && !g_calib && (want_sme || want_q8);
+    if (!use_cache) {
+        if (g_has_trim) trim_apply();
+        if (want_q8) q8_pack();
+        if (want_sme) sme_pack();
+        return;
+    }
+    uint32_t flags = (uint32_t)(want_sme ? 1 : 0) | (uint32_t)(want_q8 ? 2 : 0) |
+                     (uint32_t)(g_has_trim ? 4 : 0) | ((uint32_t)Q8_FIRST << 8);
+    size_t total = wcache_layout(NULL, want_sme, want_q8, g_has_trim, 0);
+    char cpath[1200];
+    snprintf(cpath, sizeof cpath, "%s/.pf_w_s%d_q%d_w%d.cache", dir, want_sme, want_q8, g_ff);
+
+    int fd = open(cpath, O_RDONLY);
+    if (fd >= 0) {
+        struct stat sb;
+        if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == total) {
+            void *m = mmap(NULL, total, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                const WCacheHdr *h = (const WCacheHdr *)m;
+                if (memcmp(h->magic, "PFWC0001", 8) == 0 &&
+                    h->src_size == (uint64_t)st_size && h->src_mtime == st_mtime_sec &&
+                    h->trim_hash == g_trim_hash && h->flags == flags &&
+                    h->ff == (uint32_t)g_ff && h->total_bytes == (uint64_t)total) {
+                    close(fd);
+                    wcache_layout((uint8_t *)m, want_sme, want_q8, g_has_trim, 1);
+#if defined(HAVE_SME)
+                    if (want_sme) g_sme = 1;
+#endif
+                    if (eager) touch_mem(m, total, 1);
+                    return;
+                }
+                munmap(m, total);
+            }
+        }
+        close(fd);
+    }
+
+    /* Cache miss: pack into one contiguous buffer, then persist atomically. */
+    uint8_t *buf = malloc(total);
+    if (!buf) die("out of memory");
+    memset(buf, 0, al64(sizeof(WCacheHdr)));
+    if (g_has_trim) trim_apply();
+    wcache_layout(buf, want_sme, want_q8, g_has_trim, 0);
+    if (g_has_trim) {
+        size_t off = al64(sizeof(WCacheHdr));
+        for (int l = 0; l < NL; l++) {
+            size_t nb = (size_t)NE * 2 * (size_t)g_ff * 2;
+            memcpy(buf + off, M.L[l].b1, nb);
+            free(M.L[l].b1);
+            M.L[l].b1 = (bf16 *)(buf + off);
+            off += al64(nb);
+        }
+    }
+    if (want_q8) q8_pack_into();
+#if defined(HAVE_SME)
+    if (want_sme) {
+        const size_t W = (size_t)g_ff;
+        const int nl = want_q8 ? Q8_FIRST : NL;
+        pfor((size_t)nl * NE, pack_expert, NULL);
+        for (int l = 0; l < NL; l++) {
+            Layer *y = &M.L[l];
+            pack_omajor(y->qkv_w, QKVD, D, y->qkv_p);
+            pack_omajor(y->attn_out_w, D, QD, y->out_p);
+            pack_omajor(y->gate_w, NE, D, y->gate_p);
+        }
+        for (int l = 0; l < nl; l++) {
+            Layer *y = &M.L[l];
+            if (W != FF) { if (!g_metal) { free(y->w1); free(y->w2); } }
+            else if (!g_metal) { unpin(y->w1, NE * D * 2 * W * 2); unpin(y->w2, NE * W * D * 2); }
+            y->w1 = g_pk[l][0]; y->w2 = g_pk[l][1];
+        }
+        g_sme = 1;
+    }
+#endif
+    WCacheHdr hdr = { .src_size = (uint64_t)st_size,
+                      .src_mtime = st_mtime_sec, .trim_hash = g_trim_hash,
+                      .flags = flags, .ff = (uint32_t)g_ff, .total_bytes = (uint64_t)total };
+    memcpy(hdr.magic, "PFWC0001", 8);
+    memcpy(buf, &hdr, sizeof hdr);
+    char tpath[1280];
+    snprintf(tpath, sizeof tpath, "%s.tmp.%d", cpath, (int)getpid());
+    int wfd = open(tpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (wfd >= 0) {
+        write_all(wfd, buf, total);
+        struct stat wsb;
+        int ok = (fstat(wfd, &wsb) == 0 && (size_t)wsb.st_size == total);
+        close(wfd);
+        if (ok) rename(tpath, cpath);
+        else unlink(tpath);
     }
 }
 static void gemm_s8(const int8_t *xp, int MP, int m, const int8_t *wp, int32_t *y, int K, int N) {
@@ -1034,13 +1390,23 @@ static void calib_write(const char *path, size_t ntok) {
 #define FL_D  8   /* Ll|Lm|Lo|M     */
 #define FL_WS 16
 
-static int uc_flags(uint32_t cp) {
+static uint8_t uc_ascii[128];
+static int uc_ascii_ready;
+static int uc_flags_slow(uint32_t cp) {
     int lo = 0, hi = UC_NRUNS;
     while (lo + 1 < hi) {           /* last run with start <= cp */
         int mid = (lo + hi) / 2;
         if (uc_start[mid] <= cp) lo = mid; else hi = mid;
     }
     return uc_flag[lo];
+}
+static void uc_init(void) {
+    if (uc_ascii_ready) return;
+    for (uint32_t c = 0; c < 128; c++) uc_ascii[c] = (uint8_t)uc_flags_slow(c);
+    uc_ascii_ready = 1;
+}
+static inline int uc_flags(uint32_t cp) {
+    return cp < 128 ? uc_ascii[cp] : uc_flags_slow(cp);
 }
 
 /* decode one UTF-8 codepoint at s[0..n); returns bytes consumed (1 on error) */
@@ -1062,7 +1428,8 @@ static int utf8_dec(const uint8_t *s, size_t n, uint32_t *cp) {
 /* -------------------------------------------------------------- tokenizer */
 #define HASH_BITS 20
 #define HASH_SLOTS (1u << HASH_BITS)
-static struct { uint32_t off; int32_t rank; uint16_t len; } tk_slot[HASH_SLOTS];
+typedef struct { uint32_t off; int32_t rank; uint16_t len; } TkSlot;
+static TkSlot  *tk_slot;
 static uint8_t *tk_arena;
 static int tk_max_len;
 
@@ -1104,16 +1471,54 @@ static const int B64[256] = {
     ['5']=57,['6']=58,['7']=59,['8']=60,['9']=61,['+']=62,['/']=63,
 };
 
+typedef struct {
+    char     magic[8];     /* "PFTK0001" */
+    uint64_t src_size;
+    int64_t  src_mtime;
+    uint32_t arena_len;
+    int32_t  max_len;
+} TkCacheHdr;
+
 static void tk_load(const char *dir) {
-    char path[1024];
+    uc_init();
+    char path[1024], cpath[1200];
     snprintf(path, sizeof path, "%s/o200k_base.tiktoken", dir);
+    struct stat sb;
+    if (stat(path, &sb) != 0) die("cannot open o200k_base.tiktoken");
+    snprintf(cpath, sizeof cpath, "%s/.pf_tk.cache", dir);
+    if (!g_no_cache) {
+        int cfd = open(cpath, O_RDONLY);
+        if (cfd >= 0) {
+            struct stat csb;
+            size_t base_sz = al64(sizeof(TkCacheHdr)) + HASH_SLOTS * sizeof(TkSlot);
+            if (fstat(cfd, &csb) == 0 && (size_t)csb.st_size > base_sz) {
+                void *m = mmap(NULL, (size_t)csb.st_size, PROT_READ, MAP_PRIVATE, cfd, 0);
+                if (m != MAP_FAILED) {
+                    const TkCacheHdr *h = (const TkCacheHdr *)m;
+                    if (memcmp(h->magic, "PFTK0001", 8) == 0 &&
+                        h->src_size == (uint64_t)sb.st_size && h->src_mtime == (int64_t)sb.st_mtime &&
+                        base_sz + h->arena_len == (size_t)csb.st_size) {
+                        close(cfd);
+                        tk_slot = (TkSlot *)((uint8_t *)m + al64(sizeof(TkCacheHdr)));
+                        tk_arena = (uint8_t *)tk_slot + HASH_SLOTS * sizeof(TkSlot);
+                        tk_max_len = h->max_len;
+                        return;
+                    }
+                    munmap(m, (size_t)csb.st_size);
+                }
+            }
+            close(cfd);
+        }
+    }
     FILE *f = fopen(path, "rb");
     if (!f) die("cannot open o200k_base.tiktoken");
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    char *buf = malloc(sz + 1);
-    if (fread(buf, 1, sz, f) != (size_t)sz) die("short read on tiktoken file");
+    long sz = (long)sb.st_size;
+    char *buf = malloc((size_t)sz + 1);
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) die("short read on tiktoken file");
     buf[sz] = 0; fclose(f);
-    tk_arena = malloc(sz);  /* decoded tokens are smaller than base64 text */
+    tk_slot = malloc(HASH_SLOTS * sizeof(TkSlot));
+    tk_arena = malloc((size_t)sz);  /* decoded tokens are smaller than base64 text */
+    if (!tk_slot || !tk_arena) die("out of memory");
     for (uint32_t i = 0; i < HASH_SLOTS; i++) tk_slot[i].rank = -1;
     uint32_t apos = 0;
     for (char *line = buf; line < buf + sz; ) {
@@ -1141,6 +1546,28 @@ static void tk_load(const char *dir) {
         line = nl + 1;
     }
     free(buf);
+    if (!g_no_cache) {
+        char tpath[1280];
+        snprintf(tpath, sizeof tpath, "%s.tmp.%d", cpath, (int)getpid());
+        int wfd = open(tpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (wfd >= 0) {
+            uint8_t hbuf[64] = {0};
+            TkCacheHdr hdr = { .src_size = (uint64_t)sb.st_size,
+                               .src_mtime = (int64_t)sb.st_mtime, .arena_len = apos,
+                               .max_len = tk_max_len };
+            memcpy(hdr.magic, "PFTK0001", 8);
+            memcpy(hbuf, &hdr, sizeof hdr);
+            size_t expect = al64(sizeof(TkCacheHdr)) + HASH_SLOTS * sizeof(TkSlot) + apos;
+            write_all(wfd, hbuf, al64(sizeof(TkCacheHdr)));
+            write_all(wfd, (const uint8_t *)tk_slot, HASH_SLOTS * sizeof(TkSlot));
+            write_all(wfd, tk_arena, apos);
+            struct stat wsb;
+            int ok = (fstat(wfd, &wsb) == 0 && (size_t)wsb.st_size == expect);
+            close(wfd);
+            if (ok) rename(tpath, cpath);
+            else unlink(tpath);
+        }
+    }
 }
 
 /* --- o200k_base pretokenizer: hand-compiled scanner for
@@ -1284,54 +1711,67 @@ static void tok_push(TokBuf *t, int32_t id, uint32_t bs, uint32_t be) {
 static void bpe_chunk(const uint8_t *s, size_t a, size_t b, TokBuf *out) {
     size_t n = b - a;
     int32_t whole = tk_rank(s + a, n);
-    if (whole >= 0) { tok_push(out, whole, a, b); return; }
-    /* boundaries[i] = start of part i; parts are byte ranges */
-    uint32_t *bd = malloc((n + 1) * 4);
-    int32_t *pr = malloc(n * 4);            /* pr[i] = rank of parts i+i+1 merged */
-    size_t np = n;
-    for (size_t i = 0; i <= n; i++) bd[i] = (uint32_t)(a + i);
-    for (size_t i = 0; i + 1 < np; i++)
-        pr[i] = tk_rank(s + bd[i], bd[i + 2] - bd[i]);
-    while (np > 1) {
-        int32_t best = INT32_MAX; size_t bi = SIZE_MAX;
-        for (size_t i = 0; i + 1 < np; i++)
+    if (whole >= 0) { tok_push(out, whole, (uint32_t)a, (uint32_t)b); return; }
+    /* stack fast path for normal words (n <= 256); linked parts avoid O(n^2) memmove */
+    uint32_t s_st[257], s_en[257];
+    int32_t  s_pr[257], s_prv[257], s_nxt[257];
+    uint32_t *st = n <= 256 ? s_st : malloc((n + 1) * 4);
+    uint32_t *en = n <= 256 ? s_en : malloc((n + 1) * 4);
+    int32_t  *pr = n <= 256 ? s_pr : malloc((n + 1) * 4);
+    int32_t  *prv = n <= 256 ? s_prv : malloc((n + 1) * 4);
+    int32_t  *nxt = n <= 256 ? s_nxt : malloc((n + 1) * 4);
+    for (size_t i = 0; i < n; i++) {
+        st[i] = (uint32_t)(a + i);
+        en[i] = (uint32_t)(a + i + 1);
+        prv[i] = (int32_t)i - 1;
+        nxt[i] = (i + 1 < n) ? (int32_t)(i + 1) : -1;
+        pr[i]  = (i + 1 < n) ? tk_rank(s + a + i, 2) : -1;
+    }
+    for (;;) {
+        int32_t best = INT32_MAX; int bi = -1;
+        for (int i = 0; i >= 0; i = nxt[i])
             if (pr[i] >= 0 && pr[i] < best) { best = pr[i]; bi = i; }
-        if (bi == SIZE_MAX) break;
-        /* merge parts bi,bi+1 */
-        memmove(bd + bi + 1, bd + bi + 2, (np - bi - 1) * 4);
-        memmove(pr + bi, pr + bi + 1, (np - bi - 2 + 1) * 4);
-        np--;
-        if (bi > 0)      pr[bi - 1] = tk_rank(s + bd[bi - 1], bd[bi + 1] - bd[bi - 1]);
-        if (bi + 1 < np) pr[bi] = tk_rank(s + bd[bi], bd[bi + 2] - bd[bi]);
+        if (bi < 0) break;
+        int j = nxt[bi], k = nxt[j], p = prv[bi];
+        en[bi] = en[j];
+        nxt[bi] = k;
+        if (k >= 0) prv[k] = bi;
+        pr[bi] = (k >= 0) ? tk_rank(s + st[bi], en[k] - st[bi]) : -1;
+        if (p >= 0) pr[p] = tk_rank(s + st[p], en[bi] - st[p]);
     }
-    for (size_t i = 0; i < np; i++) {
-        int32_t r = tk_rank(s + bd[i], bd[i + 1] - bd[i]);
+    for (int i = 0; i >= 0; i = nxt[i]) {
+        int32_t r = tk_rank(s + st[i], en[i] - st[i]);
         if (r < 0) die("BPE: unknown token piece");
-        tok_push(out, r, bd[i], bd[i + 1]);
+        tok_push(out, r, st[i], en[i]);
     }
-    free(bd); free(pr);
+    if (n > 256) { free(st); free(en); free(pr); free(prv); free(nxt); }
 }
 
-static const struct { const char *lit; int32_t id; } SPECIALS[] = {
-    {"<|endoftext|>", 199999}, {"<|endofprompt|>", 200018},
+static const struct { const char *lit; size_t len; int32_t id; } SPECIALS[] = {
+    {"<|endoftext|>", 13, 199999}, {"<|endofprompt|>", 15, 200018},
 };
 
 static void tokenize(const uint8_t *s, size_t n, TokBuf *out) {
     size_t i = 0;
     while (i < n) {
-        /* allowed_special="all": match special tokens first */
+        /* allowed_special="all": fast-scan for '<' before checking special literals */
         size_t sp_end = 0; int32_t sp_id = -1;
         size_t next_sp = n;
-        for (size_t k = 0; k < sizeof SPECIALS / sizeof *SPECIALS; k++) {
-            const char *lit = SPECIALS[k].lit;
-            size_t ll = strlen(lit);
-            const uint8_t *hit = memmem(s + i, n - i, lit, ll);
-            if (hit && (size_t)(hit - s) < next_sp) {
-                next_sp = hit - s;
-                sp_end = next_sp + ll;
-                sp_id = SPECIALS[k].id;
+        const uint8_t *lt = memchr(s + i, '<', n - i);
+        while (lt) {
+            size_t pos = (size_t)(lt - s);
+            if (pos + 1 < n && s[pos + 1] == '|') {
+                for (size_t k = 0; k < sizeof SPECIALS / sizeof *SPECIALS; k++) {
+                    size_t ll = SPECIALS[k].len;
+                    if (pos + ll <= n && memcmp(lt, SPECIALS[k].lit, ll) == 0) {
+                        next_sp = pos; sp_end = pos + ll; sp_id = SPECIALS[k].id;
+                        goto found_sp;
+                    }
+                }
             }
+            lt = memchr(lt + 1, '<', n - (pos + 1));
         }
+    found_sp:;
         /* pretokenize + BPE up to the next special (or end) */
         size_t stop = next_sp;
         while (i < stop) {
@@ -1341,7 +1781,7 @@ static void tokenize(const uint8_t *s, size_t n, TokBuf *out) {
             i = e;
         }
         if (sp_id >= 0) {
-            tok_push(out, sp_id, next_sp, sp_end);
+            tok_push(out, sp_id, (uint32_t)next_sp, (uint32_t)sp_end);
             i = sp_end;
         }
     }
@@ -1420,16 +1860,27 @@ static void rope_init(int T) {
 static void rms_norm(const float *x, const bf16 *scale, float *y) {
     float ss = dot_f32(x, x, D);
     float r = 1.0f / sqrtf(ss / D + RMS_EPS);
+#if defined(__aarch64__)
+    float32x4_t vr = vdupq_n_f32(r);
+    for (int i = 0; i < D; i += 8) {
+        uint16x8_t h = vld1q_u16(scale + i);
+        float32x4_t s0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16));
+        float32x4_t s1 = vreinterpretq_f32_u32(vshll_high_n_u16(h, 16));
+        vst1q_f32(y + i,     vmulq_f32(vmulq_f32(vld1q_f32(x + i),     vr), s0));
+        vst1q_f32(y + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vr), s1));
+    }
+#else
     for (int i = 0; i < D; i++) y[i] = x[i] * r * b2f(scale[i]);
+#endif
 }
 
-static void rope_apply(float *vec, int nheads, const float *rc, const float *rs) {
+static void rope_apply_scaled(float *vec, int nheads, const float *rc, const float *rs, float sc) {
     for (int h = 0; h < nheads; h++) {
         float *p = vec + h * HD;
         for (int i = 0; i < HD / 2; i++) {
             float x1 = p[2 * i], x2 = p[2 * i + 1];
-            p[2 * i]     = x1 * rc[i] - x2 * rs[i];
-            p[2 * i + 1] = x2 * rc[i] + x1 * rs[i];
+            p[2 * i]     = (x1 * rc[i] - x2 * rs[i]) * sc;
+            p[2 * i + 1] = (x2 * rc[i] + x1 * rs[i]) * sc;
         }
     }
 }
@@ -1440,8 +1891,19 @@ static void a_pre(size_t t) {      /* residual + norm -> R.tb / R.tbh */
     float *x = R.x + t * D;
     if (R.layer > 0) {
         const float *m = R.moe + t * TOPK * D;
+#if defined(__aarch64__)
+        for (int i = 0; i < D; i += 4) {
+            float32x4_t v = vld1q_f32(x + i);
+            v = vaddq_f32(v, vld1q_f32(m + i));
+            v = vaddq_f32(v, vld1q_f32(m + D + i));
+            v = vaddq_f32(v, vld1q_f32(m + 2 * D + i));
+            v = vaddq_f32(v, vld1q_f32(m + 3 * D + i));
+            vst1q_f32(x + i, v);
+        }
+#else
         for (int s = 0; s < TOPK; s++)
             for (int i = 0; i < D; i++) x[i] += m[s * D + i];
+#endif
     }
     float *tb = R.tb + t * D;
     rms_norm(x, y->attn_norm, tb);
@@ -1451,10 +1913,8 @@ static void a_post(size_t t) {     /* rope + score scale on projected q, k */
     float *q = R.q + t * QD, *k = R.k + t * KVD;
     const float *rc = R.rc + (size_t)R.pos[t] * (HD / 2);
     const float *rs = R.rs + (size_t)R.pos[t] * (HD / 2);
-    rope_apply(q, NH, rc, rs);
-    rope_apply(k, NKV, rc, rs);
-    for (int i = 0; i < QD; i++)  q[i] *= QK_SCALE;
-    for (int i = 0; i < KVD; i++) k[i] *= QK_SCALE;
+    rope_apply_scaled(q, NH, rc, rs, QK_SCALE);
+    rope_apply_scaled(k, NKV, rc, rs, QK_SCALE);
 }
 static void ph_a(void *ctx, size_t t) {
     (void)ctx;
@@ -1479,21 +1939,39 @@ static void ph_a_sme(void *ctx, size_t b) {
     Layer *y = &M.L[R.layer];
     const size_t t0 = b * DB;
     const int m = R.T - (int)t0 < DB ? R.T - (int)t0 : DB;
+    const int MP = (m + 15) & ~15;
     bf16 xp[DB * D];
-    float out[DB * QKVD];
+    float out[DB * QKVD], qb[QKVD];
     const bf16 *rows[DB] = {0};
     for (int i = 0; i < m; i++) { a_pre(t0 + i); rows[i] = R.tbh + (t0 + i) * D; }
-    pack_rows(rows, m, DB, D, xp);
-    sme_gemm(xp, DB, y->qkv_p, out, D, QKVD);
+    pack_rows(rows, m, MP, D, xp);
+    sme_gemm(xp, MP, y->qkv_p, out, D, QKVD);
+    cvt_bf16(y->qkv_b, qb, QKVD);
     for (int i = 0; i < m; i++) {
         const size_t t = t0 + i;
         const float *r = out + (size_t)i * QKVD;
         float *q = R.q + t * QD, *k = R.k + t * KVD, *v = R.v + t * KVD;
-        for (int o = 0; o < QD; o++)  q[o] = r[o] + b2f(y->qkv_b[o]);
-        for (int o = 0; o < KVD; o++) k[o] = r[QD + o] + b2f(y->qkv_b[QD + o]);
-        for (int o = 0; o < KVD; o++) v[o] = r[QD + KVD + o] + b2f(y->qkv_b[QD + KVD + o]);
+        for (int o = 0; o < QD; o += 4)
+            vst1q_f32(q + o, vaddq_f32(vld1q_f32(r + o), vld1q_f32(qb + o)));
+        for (int o = 0; o < KVD; o += 4) {
+            vst1q_f32(k + o, vaddq_f32(vld1q_f32(r + QD + o),       vld1q_f32(qb + QD + o)));
+            vst1q_f32(v + o, vaddq_f32(vld1q_f32(r + QD + KVD + o), vld1q_f32(qb + QD + KVD + o)));
+        }
         a_post(t);
-        for (int c = 0; c < KVD; c++) R.kt[(size_t)c * R.ktld + t] = k[c];   /* for attn_sme */
+    }
+    /* L1-tiled 4x4 transpose of k[m][KVD] -> R.kt[KVD][t0..t0+m) avoids 65KB-strided scalar scatter */
+    for (int i = 0; i + 4 <= m; i += 4) {
+        const uint32_t *k0 = (const uint32_t *)(R.k + (t0 + i) * KVD);
+        const uint32_t *k1 = (const uint32_t *)(R.k + (t0 + i + 1) * KVD);
+        const uint32_t *k2 = (const uint32_t *)(R.k + (t0 + i + 2) * KVD);
+        const uint32_t *k3 = (const uint32_t *)(R.k + (t0 + i + 3) * KVD);
+        for (int c = 0; c < KVD; c += 4)
+            tr4x4_u32(k0 + c, k1 + c, k2 + c, k3 + c,
+                      (uint32_t *)(R.kt + (size_t)c * R.ktld + t0 + i), (size_t)R.ktld);
+    }
+    for (int i = m & ~3; i < m; i++) {
+        const float *k = R.k + (t0 + i) * KVD;
+        for (int c = 0; c < KVD; c++) R.kt[(size_t)c * R.ktld + t0 + i] = k[c];
     }
 }
 #endif
@@ -1616,17 +2094,17 @@ static void ph_b(void *ctx, size_t t) {
     b_post(t);
 }
 #if defined(HAVE_SME)
-/* SME attention for m <= DB query tokens t0..: per head, the block's union key
- * window [kmin, kmax] (packed segments may straddle a block) is scored as
- * S^T = K Q^T, one row per key and one lane per query token, so the masked
- * softmax (band + segment) vectorizes across tokens on NEON (streaming mode
- * has no NEON) and leaves P^T in the layout O = P V consumes. K^T comes
- * pre-transposed from ph_a_sme. fp32 throughout. */
+/* GQA 7:1 batched SME attention for m <= AT_DB query tokens t0..:
+ * Batches all 7 query heads of each KV group (112 queries total) into ONE
+ * K Q_grp^T and ONE P_grp V call per KV group: 7x fewer K/V loads, 4 streaming
+ * transitions instead of 28, full 2x2 ZA tiling, and unmasked interior softmax. */
+#define HPG   (NH / NKV)          /* 7 query heads per KV group */
+#define GQA_N (HPG * AT_DB)       /* 112 queries per KV group */
 static void attn_sme(size_t t0, int m) {
-    int32_t lo[DB], hi[DB];
-    int kmin = R.T, kmax = -1;
-    for (int i = 0; i < DB; i++) {
-        if (i >= m) { lo[i] = INT32_MAX; hi[i] = INT32_MIN; continue; }   /* no keys */
+    int32_t lo[AT_DB], hi[AT_DB];
+    int kmin = R.T, kmax = -1, in_lo = -1, in_hi = R.T;
+    for (int i = 0; i < AT_DB; i++) {
+        if (i >= m) { lo[i] = INT32_MAX; hi[i] = INT32_MIN; in_lo = INT32_MAX; continue; }
         const int t = (int)t0 + i;
         int j0 = t - BAND, j1 = t + BAND;
         if (j0 < R.sst[t]) j0 = R.sst[t];
@@ -1634,46 +2112,106 @@ static void attn_sme(size_t t0, int m) {
         lo[i] = j0; hi[i] = j1;
         if (j0 < kmin) kmin = j0;
         if (j1 > kmax) kmax = j1;
+        if (j0 > in_lo) in_lo = j0;
+        if (j1 < in_hi) in_hi = j1;
     }
     const int nk = kmax - kmin + 1, nkp = (nk + 15) & ~15;
-    float qt[HD * DB], st[KW * DB], o[DB * HD], dn[DB];
+    const int j_in0 = (in_lo <= in_hi && m == AT_DB) ? (in_lo - kmin) : nk;
+    const int j_in1 = (in_lo <= in_hi && m == AT_DB) ? (in_hi - kmin + 1) : nk;
+    float qt[HD * GQA_N], st[KW * GQA_N], o[GQA_N * HD], dn[GQA_N];
     const float *sinks = M.L[R.layer].sinks;
-    int32x4_t vlo[DB / 4], vhi[DB / 4];
-    for (int q = 0; q < DB / 4; q++) { vlo[q] = vld1q_s32(lo + 4 * q); vhi[q] = vld1q_s32(hi + 4 * q); }
+    int32x4_t vlo[AT_DB / 4], vhi[AT_DB / 4];
+    for (int q = 0; q < AT_DB / 4; q++) { vlo[q] = vld1q_s32(lo + 4 * q); vhi[q] = vld1q_s32(hi + 4 * q); }
     const float32x4_t ninf = vdupq_n_f32(-INFINITY), zero = vdupq_n_f32(0);
-    for (int h = 0; h < NH; h++) {
-        const int g = h / (NH / NKV);
-        for (int d = 0; d < HD; d++)
-            for (int i = 0; i < DB; i++)
-                qt[d * DB + i] = i < m ? R.q[(t0 + i) * QD + h * HD + d] : 0.0f;
-        sme_gemm_f32(R.kt + (size_t)g * HD * R.ktld + kmin, R.ktld, nkp, qt, DB, st, DB, HD, DB);
-        const float32x4_t sink = vdupq_n_f32(sinks[h] * (float)M_LN2);
-        float32x4_t mx[DB / 4], den[DB / 4];
-        for (int q = 0; q < DB / 4; q++) mx[q] = sink;
-        for (int j = 0; j < nk; j++) {
-            const int32x4_t kj = vdupq_n_s32(kmin + j);
-            for (int q = 0; q < DB / 4; q++) {
-                uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
-                mx[q] = vmaxq_f32(mx[q], vbslq_f32(ok, vld1q_f32(st + j * DB + 4 * q), ninf));
+    static const uint32_t zq[HD] = {0};
+
+    for (int g = 0; g < NKV; g++) {
+        /* pack Q for all 7 heads of group g -> qt[HD][GQA_N] using NEON 4x4 transpose */
+        for (int hl = 0; hl < HPG; hl++) {
+            const int h = g * HPG + hl;
+            for (int i = 0; i < AT_DB; i += 4) {
+                const uint32_t *r0 = (i     < m) ? (const uint32_t *)(R.q + (t0 + i)     * QD + h * HD) : zq;
+                const uint32_t *r1 = (i + 1 < m) ? (const uint32_t *)(R.q + (t0 + i + 1) * QD + h * HD) : zq;
+                const uint32_t *r2 = (i + 2 < m) ? (const uint32_t *)(R.q + (t0 + i + 2) * QD + h * HD) : zq;
+                const uint32_t *r3 = (i + 3 < m) ? (const uint32_t *)(R.q + (t0 + i + 3) * QD + h * HD) : zq;
+                for (int d = 0; d < HD; d += 4)
+                    tr4x4_u32(r0 + d, r1 + d, r2 + d, r3 + d,
+                              (uint32_t *)(qt + (size_t)d * GQA_N + hl * AT_DB + i), GQA_N);
             }
         }
-        for (int q = 0; q < DB / 4; q++) den[q] = exp4(vsubq_f32(sink, mx[q]));
-        for (int j = 0; j < nk; j++) {
-            const int32x4_t kj = vdupq_n_s32(kmin + j);
-            for (int q = 0; q < DB / 4; q++) {
-                uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
-                float *sp = st + j * DB + 4 * q;
-                float32x4_t e = vbslq_f32(ok, exp4(vsubq_f32(vld1q_f32(sp), mx[q])), zero);
-                vst1q_f32(sp, e);
-                den[q] = vaddq_f32(den[q], e);
+        sme_gemm_f32(R.kt + (size_t)g * HD * R.ktld + kmin, R.ktld, nkp, qt, GQA_N, st, GQA_N, HD, GQA_N);
+
+        for (int hl = 0; hl < HPG; hl++) {
+            const int h = g * HPG + hl, hoff = hl * AT_DB;
+            const float32x4_t sink = vdupq_n_f32(sinks[h] * (float)M_LN2);
+            float32x4_t mx[AT_DB / 4], den[AT_DB / 4];
+            for (int q = 0; q < AT_DB / 4; q++) mx[q] = sink;
+            int j = 0;
+            for (; j < j_in0; j++) {
+                const int32x4_t kj = vdupq_n_s32(kmin + j);
+                const float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++) {
+                    uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
+                    mx[q] = vmaxq_f32(mx[q], vbslq_f32(ok, vld1q_f32(sp + 4 * q), ninf));
+                }
             }
+            for (; j < j_in1; j++) {
+                const float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++)
+                    mx[q] = vmaxq_f32(mx[q], vld1q_f32(sp + 4 * q));
+            }
+            for (; j < nk; j++) {
+                const int32x4_t kj = vdupq_n_s32(kmin + j);
+                const float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++) {
+                    uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
+                    mx[q] = vmaxq_f32(mx[q], vbslq_f32(ok, vld1q_f32(sp + 4 * q), ninf));
+                }
+            }
+            for (int q = 0; q < AT_DB / 4; q++) den[q] = exp4(vsubq_f32(sink, mx[q]));
+            j = 0;
+            for (; j < j_in0; j++) {
+                const int32x4_t kj = vdupq_n_s32(kmin + j);
+                float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++) {
+                    uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
+                    float32x4_t e = vbslq_f32(ok, exp4(vsubq_f32(vld1q_f32(sp + 4 * q), mx[q])), zero);
+                    vst1q_f32(sp + 4 * q, e);
+                    den[q] = vaddq_f32(den[q], e);
+                }
+            }
+            for (; j < j_in1; j++) {
+                float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++) {
+                    float32x4_t e = exp4(vsubq_f32(vld1q_f32(sp + 4 * q), mx[q]));
+                    vst1q_f32(sp + 4 * q, e);
+                    den[q] = vaddq_f32(den[q], e);
+                }
+            }
+            for (; j < nk; j++) {
+                const int32x4_t kj = vdupq_n_s32(kmin + j);
+                float *sp = st + (size_t)j * GQA_N + hoff;
+                for (int q = 0; q < AT_DB / 4; q++) {
+                    uint32x4_t ok = vandq_u32(vcgeq_s32(kj, vlo[q]), vcleq_s32(kj, vhi[q]));
+                    float32x4_t e = vbslq_f32(ok, exp4(vsubq_f32(vld1q_f32(sp + 4 * q), mx[q])), zero);
+                    vst1q_f32(sp + 4 * q, e);
+                    den[q] = vaddq_f32(den[q], e);
+                }
+            }
+            for (int q = 0; q < AT_DB / 4; q++) vst1q_f32(dn + hoff + 4 * q, den[q]);
         }
-        for (int q = 0; q < DB / 4; q++) vst1q_f32(dn + 4 * q, den[q]);
-        sme_gemm_f32(st, DB, DB, R.v + (size_t)kmin * KVD + g * HD, KVD, o, HD, nk, HD);
-        for (int i = 0; i < m; i++) {
-            const float inv = 1.0f / dn[i];
-            float *dst = R.ao + (t0 + i) * QD + h * HD;
-            for (int d = 0; d < HD; d++) dst[d] = o[i * HD + d] * inv;
+
+        sme_gemm_f32(st, GQA_N, GQA_N, R.v + (size_t)kmin * KVD + g * HD, KVD, o, HD, nk, HD);
+
+        for (int hl = 0; hl < HPG; hl++) {
+            const int h = g * HPG + hl, hoff = hl * AT_DB;
+            for (int i = 0; i < m; i++) {
+                const float32x4_t inv = vdupq_n_f32(1.0f / dn[hoff + i]);
+                const float *src = o + (size_t)(hoff + i) * HD;
+                float *dst = R.ao + (t0 + i) * QD + h * HD;
+                for (int d = 0; d < HD; d += 4)
+                    vst1q_f32(dst + d, vmulq_f32(vld1q_f32(src + d), inv));
+            }
         }
     }
 }
@@ -1683,28 +2221,34 @@ static void ph_b_sme(void *ctx, size_t b) {
     Layer *y = &M.L[R.layer];
     const size_t t0 = b * DB;
     const int m = R.T - (int)t0 < DB ? R.T - (int)t0 : DB;
+    const int MP = (m + 15) & ~15;
     bf16 xp[DB * QD], hb[DB][QD];
-    float out[DB * D];
+    float out[DB * D], ob[D], gb[NE];
     const bf16 *rows[DB] = {0};
-    attn_sme(t0, m);
+    for (int sub = 0; sub < m; sub += AT_DB)
+        attn_sme(t0 + sub, m - sub < AT_DB ? m - sub : AT_DB);
     for (int i = 0; i < m; i++) {
         cvt_f32_bf16(R.ao + (t0 + i) * QD, hb[i], QD);
         rows[i] = hb[i];
     }
-    pack_rows(rows, m, DB, QD, xp);
-    sme_gemm(xp, DB, y->out_p, out, QD, D);
+    pack_rows(rows, m, MP, QD, xp);
+    sme_gemm(xp, MP, y->out_p, out, QD, D);
+    cvt_bf16(y->attn_out_b, ob, D);
     for (int i = 0; i < m; i++) {
         float *x = R.x + (t0 + i) * D;
         const float *r = out + (size_t)i * D;
-        for (int o = 0; o < D; o++) x[o] += r[o] + b2f(y->attn_out_b[o]);
+        for (int o = 0; o < D; o += 4)
+            vst1q_f32(x + o, vaddq_f32(vld1q_f32(x + o), vaddq_f32(vld1q_f32(r + o), vld1q_f32(ob + o))));
         b_norm(t0 + i);
         rows[i] = R.tbh + (t0 + i) * D;
     }
-    pack_rows(rows, m, DB, D, xp);  /* router: [DB][D] x [D][NE] */
-    sme_gemm(xp, DB, y->gate_p, out, D, NE);
+    pack_rows(rows, m, MP, D, xp);  /* router: [MP][D] x [D][NE] */
+    sme_gemm(xp, MP, y->gate_p, out, D, NE);
+    cvt_bf16(y->gate_b, gb, NE);
     for (int i = 0; i < m; i++) {
         float *g = out + (size_t)i * NE;
-        for (int e = 0; e < NE; e++) g[e] += b2f(y->gate_b[e]);
+        for (int e = 0; e < NE; e += 4)
+            vst1q_f32(g + e, vaddq_f32(vld1q_f32(g + e), vld1q_f32(gb + e)));
         b_route(t0 + i, g);
     }
 }
@@ -1741,8 +2285,8 @@ static void calib_add(int e, const double *imp) {
 }
 
 /* phase C: experts (parallel over experts, chained token lists) */
-#define MOE_BP ((MOE_B + 15) & ~15)   /* expert block rows, padded to the 16-row tile */
-/* --int8 expert block: m <= MOE_B (token, slot) items of expert e */
+#define MOE_BP ((MOE_B_SME + 15) & ~15)   /* expert block rows, padded to the 16-row tile */
+/* --int8 expert block: m <= MOE_B_SME (token, slot) items of expert e */
 static void moe_block_q8(int e, const int *blk, int m) {
     const int l = R.layer, W = g_ff, MP = (m + 15) & ~15;
     const Layer *y = &M.L[l];
@@ -1750,33 +2294,84 @@ static void moe_block_q8(int e, const int *blk, int m) {
     const float *s1 = g_s8[l][0] + (size_t)e * 2 * W, *s2 = g_s8[l][1] + (size_t)e * D;
     int32_t acc[MOE_BP * 2 * FF];
     int8_t xp[MOE_BP * D] __attribute__((aligned(64)));   /* D == FF: either GEMM's input */
-    int8_t hq[FF];
+    int8_t hq[MOE_BP][FF];
     float xs[MOE_BP], b1[2 * FF], b2[D], f[2 * FF], h[FF];
-    for (int i = 0; i < MP; i++) {     /* gather [D/4][MP][4]; pad rows zero */
+    static const uint32_t zq8[D / 4] = {0};
+    for (int i = 0; i < m; i++) xs[i] = R.xs[blk[i] / TOPK];
+#if defined(__aarch64__)
+    for (int i = 0; i < MP; i += 4) {  /* NEON 4x4 uint32 gather+pack [D/4][MP][4] */
+        const uint32_t *r0 = (i     < m) ? (const uint32_t *)(R.xq + (size_t)(blk[i]     / TOPK) * D) : zq8;
+        const uint32_t *r1 = (i + 1 < m) ? (const uint32_t *)(R.xq + (size_t)(blk[i + 1] / TOPK) * D) : zq8;
+        const uint32_t *r2 = (i + 2 < m) ? (const uint32_t *)(R.xq + (size_t)(blk[i + 2] / TOPK) * D) : zq8;
+        const uint32_t *r3 = (i + 3 < m) ? (const uint32_t *)(R.xq + (size_t)(blk[i + 3] / TOPK) * D) : zq8;
+        uint32_t *d32 = (uint32_t *)xp;
+        for (int k = 0; k < D / 4; k += 4)
+            tr4x4_u32(r0 + k, r1 + k, r2 + k, r3 + k, d32 + (size_t)k * MP + i, (size_t)MP);
+    }
+#else
+    for (int i = 0; i < MP; i++) {
         const int8_t *src = i < m ? R.xq + (size_t)(blk[i] / TOPK) * D : NULL;
-        if (src) xs[i] = R.xs[blk[i] / TOPK];
         for (int k = 0; k < D / 4; k++) {
             if (src) memcpy(xp + ((size_t)k * MP + i) * 4, src + 4 * k, 4);
             else memset(xp + ((size_t)k * MP + i) * 4, 0, 4);
         }
     }
+#endif
     gemm_s8(xp, MP, m, w1, acc, D, 2 * W);
     cvt_bf16(y->b1 + (size_t)e * 2 * W, b1, 2 * W);
     cvt_bf16(y->b2 + (size_t)e * D, b2, D);
     for (int i = 0; i < m; i++) {
         const int32_t *r = acc + (size_t)i * 2 * W;
+#if defined(__aarch64__)
+        const float32x4_t vxs = vdupq_n_f32(xs[i]);
+        for (int j = 0; j < 2 * W; j += 4) {
+            float32x4_t rf = vcvtq_f32_s32(vld1q_s32(r + j));
+            float32x4_t sc = vmulq_f32(vxs, vld1q_f32(s1 + j));
+            vst1q_f32(f + j, vfmaq_f32(vld1q_f32(b1 + j), rf, sc));
+        }
+#else
         for (int j = 0; j < 2 * W; j++) f[j] = (float)r[j] * (xs[i] * s1[j]) + b1[j];
+#endif
         swiglu_act(f, h, W);
         fwht_row(h, W);
-        q8_row(h, W, hq, &xs[i]);      /* [W/4][MP][4]; pad rows still zero */
-        for (int k = 0; k < W / 4; k++) memcpy(xp + ((size_t)k * MP + i) * 4, hq + 4 * k, 4);
+        q8_row(h, W, hq[i], &xs[i]);
     }
+#if defined(__aarch64__)
+    for (int i = 0; i < MP; i += 4) {
+        const uint32_t *r0 = (i     < m) ? (const uint32_t *)hq[i]     : zq8;
+        const uint32_t *r1 = (i + 1 < m) ? (const uint32_t *)hq[i + 1] : zq8;
+        const uint32_t *r2 = (i + 2 < m) ? (const uint32_t *)hq[i + 2] : zq8;
+        const uint32_t *r3 = (i + 3 < m) ? (const uint32_t *)hq[i + 3] : zq8;
+        uint32_t *d32 = (uint32_t *)xp;
+        int k = 0;
+        for (; k + 4 <= W / 4; k += 4)
+            tr4x4_u32(r0 + k, r1 + k, r2 + k, r3 + k, d32 + (size_t)k * MP + i, (size_t)MP);
+        for (; k < W / 4; k++) {
+            d32[(size_t)k * MP + i]     = r0[k];
+            d32[(size_t)k * MP + i + 1] = r1[k];
+            d32[(size_t)k * MP + i + 2] = r2[k];
+            d32[(size_t)k * MP + i + 3] = r3[k];
+        }
+    }
+#else
+    for (int i = 0; i < m; i++)
+        for (int k = 0; k < W / 4; k++) memcpy(xp + ((size_t)k * MP + i) * 4, hq[i] + 4 * k, 4);
+#endif
     gemm_s8(xp, MP, m, w2, acc, W, D);
     for (int i = 0; i < m; i++) {
         const float gw = R.gates[blk[i]];
         float *o = R.moe + (size_t)blk[i] * D;
         const int32_t *r = acc + (size_t)i * D;
+#if defined(__aarch64__)
+        const float32x4_t vxs = vdupq_n_f32(xs[i]), vgw = vdupq_n_f32(gw);
+        for (int j = 0; j < D; j += 4) {
+            float32x4_t rf = vcvtq_f32_s32(vld1q_s32(r + j));
+            float32x4_t sc = vmulq_f32(vxs, vld1q_f32(s2 + j));
+            vst1q_f32(o + j, vmulq_f32(vfmaq_f32(vld1q_f32(b2 + j), rf, sc), vgw));
+        }
+#else
         for (int j = 0; j < D; j++) o[j] = ((float)r[j] * (xs[i] * s2[j]) + b2[j]) * gw;
+#endif
     }
 }
 static void ph_c_q8(void *ctx, size_t c) {
@@ -1799,7 +2394,8 @@ static void moe_block_sme(const bf16 *w1, const bf16 *b1, const bf16 *w2, const 
     cvt_bf16(b1, bias, 2 * W);
     for (int i = 0; i < m; i++) {
         float *r = y1 + (size_t)i * 2 * W;
-        for (int j = 0; j < 2 * W; j++) r[j] += bias[j];
+        for (int j = 0; j < 2 * W; j += 4)
+            vst1q_f32(r + j, vaddq_f32(vld1q_f32(r + j), vld1q_f32(bias + j)));
         swiglu_act(r, h, W);
         if (g_calib) {
             float gw = R.gates[blk[i]];
@@ -1812,10 +2408,11 @@ static void moe_block_sme(const bf16 *w1, const bf16 *b1, const bf16 *w2, const 
     sme_gemm(xp, MP, w2, y2, W, D);
     cvt_bf16(b2, bias, D);
     for (int i = 0; i < m; i++) {
-        float gw = R.gates[blk[i]];
+        float32x4_t vgw = vdupq_n_f32(R.gates[blk[i]]);
         float *o = R.moe + (size_t)blk[i] * D;
         const float *r = y2 + (size_t)i * D;
-        for (int j = 0; j < D; j++) o[j] = (r[j] + bias[j]) * gw;
+        for (int j = 0; j < D; j += 4)
+            vst1q_f32(o + j, vmulq_f32(vaddq_f32(vld1q_f32(r + j), vld1q_f32(bias + j)), vgw));
     }
     if (g_calib) calib_add(e, imp);
 }
@@ -1963,12 +2560,13 @@ static void forward(const int32_t *ids, int T) {
             R.bucket[e] = it;
         }
         int w = 0, nc = 0;
+        const int chunk_b = (g_sme || (g_q8 && l >= Q8_FIRST)) ? MOE_B_SME : MOE_B;
         for (int e = 0; e < NE; e++) {
             int start = w;
             for (int it = R.bucket[e]; it >= 0; it = R.chain[it]) {
                 R.wlist[w++] = it;
-                if (w - start == MOE_B) {
-                    R.wchunk[nc++] = (struct WChunk){e, start, MOE_B};
+                if (w - start == chunk_b) {
+                    R.wchunk[nc++] = (struct WChunk){e, start, chunk_b};
                     start = w;
                 }
             }
@@ -2010,19 +2608,52 @@ static void viterbi_init(void) {
     }
 }
 
+/* Sparse BIOES Viterbi: O/B/S share one argmax over the 17 closed states
+ * (O, E, S); I/E of a category pick between its B and I. Falls back to the
+ * dense 33x33 step whenever a disallowed transition could tie or win: bit-identical. */
 static void viterbi(const float *lp, int T, uint8_t *out) {
     float s0[NC], s1[NC];
-    uint8_t *bp = malloc((size_t)T * NC);
+    uint8_t s_bp[512 * NC];
+    uint8_t *bp = T <= 512 ? s_bp : malloc((size_t)T * NC);
     for (int c = 0; c < NC; c++) s0[c] = lp[c] + vt_start[c];
     for (int t = 1; t < T; t++) {
-        for (int d = 0; d < NC; d++) {
-            float best = NEG_INF * 2; int barg = 0;
-            for (int c = 0; c < NC; c++) {
-                float v = s0[c] + vt_trans[c][d];
-                if (v > best) { best = v; barg = c; }
+        const float *l = lp + (size_t)t * NC;
+        uint8_t *b = bp + (size_t)t * NC;
+        float bc = s0[0], mx = s0[0]; int ac = 0;
+        for (int k = 0; k < NCAT; k++) {
+            int e = 3 + 4 * k, s = 4 + 4 * k;
+            if (s0[e] > bc) { bc = s0[e]; ac = e; }
+            if (s0[s] > bc) { bc = s0[s]; ac = s; }
+        }
+        float lo = bc;
+        uint8_t pk[NCAT];
+        for (int k = 0; k < NCAT; k++) {
+            int bi = 1 + 4 * k, ii = 2 + 4 * k;
+            int p = s0[ii] > s0[bi] ? ii : bi;
+            pk[k] = (uint8_t)p;
+            if (s0[p] < lo) lo = s0[p];
+        }
+        for (int c = 0; c < NC; c++) if (s0[c] > mx) mx = s0[c];
+        if (!(mx + NEG_INF < lo) || !(lo > NEG_INF * 2)) {
+            for (int d = 0; d < NC; d++) {
+                float best = NEG_INF * 2; int barg = 0;
+                for (int c = 0; c < NC; c++) {
+                    float v = s0[c] + vt_trans[c][d];
+                    if (v > best) { best = v; barg = c; }
+                }
+                s1[d] = best + l[d];
+                b[d] = (uint8_t)barg;
             }
-            s1[d] = best + lp[t * NC + d];
-            bp[t * NC + d] = (uint8_t)barg;
+        } else {
+            s1[0] = bc + l[0]; b[0] = (uint8_t)ac;
+            for (int k = 0; k < NCAT; k++) {
+                int bi = 1 + 4 * k;
+                float v = s0[pk[k]];
+                s1[bi]     = bc + l[bi];     b[bi]     = (uint8_t)ac;   /* B */
+                s1[bi + 1] = v + l[bi + 1];  b[bi + 1] = pk[k];         /* I */
+                s1[bi + 2] = v + l[bi + 2];  b[bi + 2] = pk[k];         /* E */
+                s1[bi + 3] = bc + l[bi + 3]; b[bi + 3] = (uint8_t)ac;   /* S */
+            }
         }
         memcpy(s0, s1, sizeof s0);
     }
@@ -2031,7 +2662,7 @@ static void viterbi(const float *lp, int T, uint8_t *out) {
         if (s0[c] + vt_end[c] > bv) { bv = s0[c] + vt_end[c]; best = c; }
     out[T - 1] = (uint8_t)best;
     for (int t = T - 1; t > 0; t--) out[t - 1] = bp[t * NC + out[t]];
-    free(bp);
+    if (T > 512) free(bp);
 }
 
 static void argmax_labels(const float *lp, int T, uint8_t *out) {
@@ -2154,8 +2785,9 @@ static void print_placeholder(int cat) {
 /* labels -> final render-ready spans for one document */
 static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
                         const float *lp, int use_argmax, Span *sp) {
-    if (tk->n == 0) return 0;
-    uint8_t *lab = malloc(tk->n);
+    if (tk->n == 0 || !lp) return 0;
+    uint8_t s_lab[512];
+    uint8_t *lab = tk->n <= 512 ? s_lab : malloc(tk->n);
     if (use_argmax) argmax_labels(lp, (int)tk->n, lab);
     else            viterbi(lp, (int)tk->n, lab);
     size_t ns = labels_to_spans(lab, tk, sp);
@@ -2165,7 +2797,7 @@ static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
     }
     size_t w = 0;
     for (size_t i = 0; i < ns; i++) if (sp[i].be > sp[i].bs) sp[w++] = sp[i];
-    free(lab);
+    if (tk->n > 512) free(lab);
     return select_spans(sp, w);
 }
 
@@ -2180,6 +2812,53 @@ static void sb_put(SB *b, const void *s, size_t n) {
     memcpy(b->p + b->n, s, n); b->n += n;
 }
 static void sb_str(SB *b, const char *s) { sb_put(b, s, strlen(s)); }
+static void sb_u32(SB *b, uint32_t v) {
+    char t[10]; int n = 0;
+    do { t[9 - n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    sb_put(b, t + 10 - n, (size_t)n);
+}
+
+/* byte-identical to emit_doc's output for one document */
+static void format_doc_sb(SB *o, const char *text, size_t text_len,
+                          const Span *sp, size_t ns, int json) {
+    if (json) {
+        sb_str(o, "{\"spans\":[");
+        for (size_t i = 0; i < ns; i++) {
+            sb_str(o, i ? ",{\"label\":\"" : "{\"label\":\"");
+            sb_str(o, CAT[sp[i].cat]);
+            sb_str(o, "\",\"start\":"); sb_u32(o, sp[i].bs);
+            sb_str(o, ",\"end\":");     sb_u32(o, sp[i].be);
+            sb_str(o, ",\"text\":\"");
+            uint32_t run = sp[i].bs;
+            for (uint32_t b = sp[i].bs; b < sp[i].be; b++) {
+                uint8_t c = (uint8_t)text[b];
+                if (c != '"' && c != '\\' && c >= 0x20) continue;
+                sb_put(o, text + run, b - run);
+                char e[6] = {'\\', (char)c};
+                if (c < 0x20) {
+                    static const char hx[] = "0123456789abcdef";
+                    e[1] = 'u'; e[2] = '0'; e[3] = '0'; e[4] = hx[c >> 4]; e[5] = hx[c & 15];
+                    sb_put(o, e, 6);
+                } else sb_put(o, e, 2);
+                run = b + 1;
+            }
+            sb_put(o, text + run, sp[i].be - run);
+            sb_str(o, "\"}");
+        }
+        sb_str(o, "]}\n");
+    } else {
+        uint32_t pos = 0;
+        for (size_t i = 0; i < ns; i++) {
+            sb_put(o, text + pos, sp[i].bs - pos);
+            sb_str(o, "<");
+            for (const char *p = CAT[sp[i].cat]; *p; p++) { char c = *p & ~0x20; sb_put(o, &c, 1); }
+            sb_str(o, ">");
+            pos = sp[i].be;
+        }
+        sb_put(o, text + pos, text_len - pos);
+        sb_put(o, "\n", 1);
+    }
+}
 
 /* masked text for one document into a buffer */
 static void mask_doc_sb(const char *text, size_t text_len, const TokBuf *tk,
@@ -2240,13 +2919,108 @@ typedef struct { const char *txt; size_t len; TokBuf tk; float *lp; } Doc;
 static int g_cap, g_nbatch;
 static int32_t *g_bids;
 
-static void engine_init(int n_ctx, int cap) {
-    if (cap < n_ctx) cap = n_ctx;
+static void engine_init(int n_ctx, int cap, int max_rope) {
+    if (cap < 1) cap = 1;
+    if (max_rope < 1) max_rope = 1;
+    if (max_rope > n_ctx) max_rope = n_ctx;
     g_cap = cap;
+    if (g_metal) {
+        R.rc  = malloc((size_t)max_rope * (HD / 2) * 4);
+        R.rs  = malloc((size_t)max_rope * (HD / 2) * 4);
+        R.lp  = malloc((size_t)cap * NC * 4);
+        R.pos = malloc((size_t)cap * 4);
+        R.sst = malloc((size_t)cap * 4);
+        R.sen = malloc((size_t)cap * 4);
+        rope_init(max_rope);
+        g_bids = malloc((size_t)cap * 4);
+#if defined(PF_METAL)
+        MetalWeights mw = { .st_base = st_mmap, .st_size = st_size,
+                            .emb = M.emb, .fnorm = M.fnorm, .unemb = M.unemb,
+                            .ff = g_ff, .trimmed = g_has_trim };
+        for (int l = 0; l < NL; l++) {
+            mw.L[l] = (MetalLayerPtrs){
+                M.L[l].attn_norm, M.L[l].qkv_w, M.L[l].qkv_b, M.L[l].sinks,
+                M.L[l].attn_out_w, M.L[l].attn_out_b, M.L[l].mlp_norm,
+                M.L[l].gate_w, M.L[l].gate_b, M.L[l].w1, M.L[l].b1, M.L[l].w2, M.L[l].b2
+            };
+        }
+        if (!metal_init(&mw, cap, max_rope, R.rc, R.rs)) g_metal = 0;
+#endif
+        if (g_metal) return;
+        free(R.rc); free(R.rs); free(R.lp); free(R.pos); free(R.sst); free(R.sen); free(g_bids);
+        return; /* caller will run weights_prepare + engine_init for CPU fallback */
+    }
     buf_alloc(cap);
-    rope_init(n_ctx < cap ? n_ctx : cap);
+    rope_init(max_rope);
     g_bids = malloc((size_t)cap * 4);
 }
+
+#if defined(PF_METAL)
+/* Heterogeneous work-stealing batch queue: GPU claims large chunks (up to gpu_cap),
+ * CPU SME2 concurrently claims L2-hot chunks (<= cpu_cap, shrinking near the tail
+ * so both silicon engines finish together with zero load imbalance). */
+typedef struct { size_t doc, off; int len, bat_off; } HSeg;
+typedef struct {
+    pthread_mutex_t mu;
+    Doc *docs; size_t ndoc, d, doff, rem_tok;
+    int n_ctx, cpu_cap;
+    size_t gpu_tok, cpu_tok;
+    int gpu_batches, cpu_batches;
+} HeteroQ;
+
+static int hq_claim(HeteroQ *q, int max_tok, int is_cpu, int32_t *ids, int *pos, int *sst, int *sen,
+                    HSeg *segq, int *out_nseg) {
+    pthread_mutex_lock(&q->mu);
+    if (is_cpu) {
+        /* Leave small final tail to the faster GPU so CPU never straggles past GPU */
+        if (q->rem_tok < 4096) { pthread_mutex_unlock(&q->mu); *out_nseg = 0; return 0; }
+        size_t lim = q->rem_tok / 4;
+        if (lim < 1024) lim = 1024;
+        if ((size_t)max_tok > lim) max_tok = (int)lim;
+    }
+    int bt = 0, nseg = 0;
+    while (q->d < q->ndoc) {
+        if (q->doff >= q->docs[q->d].tk.n) { q->d++; q->doff = 0; continue; }
+        int len = (int)(q->docs[q->d].tk.n - q->doff);
+        if (len > q->n_ctx) len = q->n_ctx;
+        if (bt + len > max_tok) {
+            if (bt > 0) break;
+            if (is_cpu) { pthread_mutex_unlock(&q->mu); *out_nseg = 0; return 0; }
+            break;
+        }
+        segq[nseg] = (HSeg){ q->d, q->doff, len, bt };
+        memcpy(ids + bt, q->docs[q->d].tk.id + q->doff, (size_t)len * 4);
+        for (int i = 0; i < len; i++) {
+            pos[bt + i] = i; sst[bt + i] = bt; sen[bt + i] = bt + len;
+        }
+        bt += len; nseg++; q->doff += len;
+    }
+    q->rem_tok -= (size_t)bt;
+    if (bt > 0) {
+        if (is_cpu) { q->cpu_tok += (size_t)bt; q->cpu_batches++; }
+        else        { q->gpu_tok += (size_t)bt; q->gpu_batches++; }
+    }
+    pthread_mutex_unlock(&q->mu);
+    *out_nseg = nseg;
+    return bt;
+}
+
+static void *hetero_cpu_worker(void *arg) {
+    HeteroQ *q = (HeteroQ *)arg;
+    HSeg *segq = malloc(((size_t)q->cpu_cap + 1) * sizeof *segq);
+    for (;;) {
+        int nseg = 0;
+        int bt = hq_claim(q, q->cpu_cap, 1, g_bids, R.pos, R.sst, R.sen, segq, &nseg);
+        if (bt == 0) break;
+        forward(g_bids, bt);
+        for (int s = 0; s < nseg; s++)
+            memcpy(q->docs[segq[s].doc].lp + segq[s].off * NC,
+                   R.lp + (size_t)segq[s].bat_off * NC, (size_t)segq[s].len * NC * 4);
+    }
+    free(segq);
+    return NULL;
+}
+#endif
 
 /* tokenized docs in -> per-doc logprobs out, packing segments into batches */
 static void run_docs(Doc *docs, size_t ndoc, int n_ctx) {
@@ -2255,8 +3029,112 @@ static void run_docs(Doc *docs, size_t ndoc, int n_ctx) {
         docs[d].lp = malloc(docs[d].tk.n * NC * 4 + 4);
         total += docs[d].tk.n;
     }
-    struct Seg { size_t doc, off; int len, bat_off; } *segq =
-        malloc((total / (size_t)n_ctx + ndoc + 1) * sizeof *segq);
+    struct Seg { size_t doc, off; int len, bat_off; };
+#if defined(PF_METAL)
+    if (g_metal && g_hetero) {
+        /* Heterogeneous concurrent Metal GPU + CPU SME2 execution */
+        int gpu_chunk = g_cap;
+        if (gpu_chunk > 32768) gpu_chunk = 32768;   /* finer granularity for balanced stealing */
+        if (gpu_chunk < n_ctx) gpu_chunk = n_ctx;
+        HeteroQ hq = { .mu = PTHREAD_MUTEX_INITIALIZER, .docs = docs, .ndoc = ndoc,
+                       .d = 0, .doff = 0, .rem_tok = total, .n_ctx = n_ctx,
+                       .cpu_cap = 8192 < n_ctx ? n_ctx : 8192 };
+        pthread_t cth;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, (size_t)8 << 20);
+        if (pthread_create(&cth, &at, hetero_cpu_worker, &hq)) die("pthread_create failed");
+        pthread_attr_destroy(&at);
+
+        struct Slot { int32_t *ids; int *pos, *sst, *sen; float *lp; HSeg *segq; int nseg, bt; } sl[2];
+        for (int s = 0; s < 2; s++) {
+            sl[s].ids  = malloc((size_t)gpu_chunk * 4);
+            sl[s].pos  = malloc((size_t)gpu_chunk * 4);
+            sl[s].sst  = malloc((size_t)gpu_chunk * 4);
+            sl[s].sen  = malloc((size_t)gpu_chunk * 4);
+            sl[s].lp   = malloc((size_t)gpu_chunk * NC * 4);
+            sl[s].segq = malloc(((size_t)gpu_chunk + 1) * sizeof *sl[s].segq);
+            sl[s].nseg = sl[s].bt = 0;
+        }
+        int ps = 0, fly = -1;
+        for (;;) {
+            struct Slot *S = &sl[ps];
+            int nseg = 0;
+            int bt = hq_claim(&hq, gpu_chunk, 0, S->ids, S->pos, S->sst, S->sen, S->segq, &nseg);
+            S->bt = bt; S->nseg = nseg;
+            if (bt > 0) metal_submit(ps, S->ids, S->pos, S->sst, S->sen, bt, g_skip_beta);
+            if (fly >= 0) {
+                struct Slot *F = &sl[fly];
+                metal_wait(fly, F->lp, F->bt);
+                for (int s = 0; s < F->nseg; s++)
+                    memcpy(docs[F->segq[s].doc].lp + F->segq[s].off * NC,
+                           F->lp + (size_t)F->segq[s].bat_off * NC, (size_t)F->segq[s].len * NC * 4);
+            }
+            if (bt == 0) break;
+            fly = ps; ps ^= 1;
+        }
+        pthread_join(cth, NULL);
+        g_nbatch += hq.gpu_batches + hq.cpu_batches;
+        for (int s = 0; s < 2; s++) {
+            free(sl[s].ids); free(sl[s].pos); free(sl[s].sst); free(sl[s].sen);
+            free(sl[s].lp); free(sl[s].segq);
+        }
+        return;
+    }
+    if (g_metal) {
+        /* Double-buffered async Metal dispatch: pack batch k+1 while batch k runs on GPU */
+        struct Slot {
+            int32_t *ids; int *pos, *sst, *sen; float *lp;
+            struct Seg *segq; int nseg, bt;
+        } sl[2];
+        size_t max_seg = total / (size_t)n_ctx + ndoc + 1;
+        for (int s = 0; s < 2; s++) {
+            sl[s].ids  = (s == 0) ? g_bids : malloc((size_t)g_cap * 4);
+            sl[s].pos  = (s == 0) ? R.pos  : malloc((size_t)g_cap * 4);
+            sl[s].sst  = (s == 0) ? R.sst  : malloc((size_t)g_cap * 4);
+            sl[s].sen  = (s == 0) ? R.sen  : malloc((size_t)g_cap * 4);
+            sl[s].lp   = (s == 0) ? R.lp   : malloc((size_t)g_cap * NC * 4);
+            sl[s].segq = malloc(max_seg * sizeof *sl[s].segq);
+            sl[s].nseg = sl[s].bt = 0;
+        }
+        size_t d = 0, doff = 0;
+        int ps = 0, fly = -1;
+        for (;;) {
+            struct Slot *S = &sl[ps];
+            int bt = 0, nseg = 0;
+            while (d < ndoc) {
+                if (doff >= docs[d].tk.n) { d++; doff = 0; continue; }
+                int len = (int)(docs[d].tk.n - doff);
+                if (len > n_ctx) len = n_ctx;
+                if (bt + len > g_cap) break;
+                S->segq[nseg] = (struct Seg){d, doff, len, bt};
+                memcpy(S->ids + bt, docs[d].tk.id + doff, (size_t)len * 4);
+                for (int i = 0; i < len; i++) {
+                    S->pos[bt + i] = i; S->sst[bt + i] = bt; S->sen[bt + i] = bt + len;
+                }
+                bt += len; nseg++; doff += len;
+            }
+            S->bt = bt; S->nseg = nseg;
+            if (bt > 0) {
+                metal_submit(ps, S->ids, S->pos, S->sst, S->sen, bt, g_skip_beta);
+                g_nbatch++;
+            }
+            if (fly >= 0) {
+                struct Slot *F = &sl[fly];
+                metal_wait(fly, F->lp, F->bt);
+                for (int s = 0; s < F->nseg; s++)
+                    memcpy(docs[F->segq[s].doc].lp + F->segq[s].off * NC,
+                           F->lp + (size_t)F->segq[s].bat_off * NC, (size_t)F->segq[s].len * NC * 4);
+            }
+            if (bt == 0) break;
+            fly = ps; ps ^= 1;
+        }
+        free(sl[0].segq); free(sl[1].segq);
+        free(sl[1].ids); free(sl[1].pos); free(sl[1].sst); free(sl[1].sen); free(sl[1].lp);
+        return;
+    }
+#endif
+    struct Seg *segq = malloc((total / (size_t)n_ctx + ndoc + 1) * sizeof *segq);
     size_t d = 0, doff = 0;
     while (d < ndoc) {
         int bt = 0, nseg = 0;
@@ -2458,40 +3336,74 @@ static const Adapter ADAPTERS[] = {
 
 /* ---------------------------------------------------- cross-request batcher
  * Connection threads tokenize and enqueue jobs; one batcher thread drains the
- * queue after a short linger window and runs a single packed forward over
- * every document in flight. Only the batcher touches the model buffers. */
-typedef struct Job { Doc *docs; size_t ndoc; int done; struct Job *next; } Job;
+ * queue using adaptive linger (dispatches immediately when idle and no peer is
+ * mid-read, when queued tokens reach --dispatch-tok, or after --linger-gap us). */
+typedef struct Job { Doc *docs; size_t ndoc, ntok; int done; pthread_cond_t cv; struct Job *next; } Job;
 static pthread_mutex_t bq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  bq_new  = PTHREAD_COND_INITIALIZER;
-static pthread_cond_t  bq_done = PTHREAD_COND_INITIALIZER;
 static Job *bq_head, *bq_tail;
-static int g_nctx_srv, g_argmax_srv, g_linger_us = 8000;
+static size_t bq_tok;
+static int bq_presub;
+static int g_nctx_srv, g_argmax_srv, g_linger_us = 8000, g_linger_fixed, g_gap_us = 1000;
+static long g_dispatch_tok;
+static __thread int t_presub;
+static struct { double fwd_ms, wait_ms; size_t fwd, jobs, docs, tok; } bq_st;
 
 static void *batcher_main(void *arg) {
     (void)arg;
+    size_t thr = g_dispatch_tok > 0 ? (size_t)g_dispatch_tok : (size_t)g_cap;
     for (;;) {
         pthread_mutex_lock(&bq_mu);
+        int idle = !bq_head;
         while (!bq_head) pthread_cond_wait(&bq_new, &bq_mu);
+        double tw = now_ms();
+        if (g_linger_fixed) {
+            pthread_mutex_unlock(&bq_mu);
+            if (g_linger_us > 0) usleep((useconds_t)g_linger_us);
+            pthread_mutex_lock(&bq_mu);
+        } else if (idle && g_linger_us > 0) {
+            double t_end = tw + g_linger_us / 1e3, t_last = tw;
+            Job *seen = bq_tail;
+            while (bq_tok < thr && bq_presub > 0) {
+                double t = now_ms();
+                if (bq_tail != seen) { seen = bq_tail; t_last = t; }
+                double dl = t_end;
+                if (g_gap_us > 0 && t_last + g_gap_us / 1e3 < dl) dl = t_last + g_gap_us / 1e3;
+                if (t >= dl) break;
+                struct timespec ts = { (time_t)(dl / 1e3), (long)(fmod(dl, 1e3) * 1e6) };
+                pthread_cond_timedwait(&bq_new, &bq_mu, &ts);
+            }
+        }
+        bq_st.wait_ms += now_ms() - tw;
+        Job *jobs = bq_head, *last = bq_head;
+        size_t tok = last->ntok;
+        if (g_linger_fixed) { last = bq_tail; tok = bq_tok; }
+        else while (last->next && tok + last->next->ntok <= (size_t)g_cap) {
+            last = last->next; tok += last->ntok;
+        }
+        bq_head = last->next;
+        if (!bq_head) bq_tail = NULL;
+        last->next = NULL;
+        bq_tok -= tok;
         pthread_mutex_unlock(&bq_mu);
-        if (g_linger_us > 0) usleep((useconds_t)g_linger_us);   /* let peers pile in */
-        pthread_mutex_lock(&bq_mu);
-        Job *jobs = bq_head;
-        bq_head = bq_tail = NULL;
-        pthread_mutex_unlock(&bq_mu);
-        size_t total = 0;
-        for (Job *j = jobs; j; j = j->next) total += j->ndoc;
+        size_t total = 0, njob = 0;
+        for (Job *j = jobs; j; j = j->next) { total += j->ndoc; njob++; }
         Doc *all = malloc((total ? total : 1) * sizeof *all);
         size_t k = 0;
         for (Job *j = jobs; j; j = j->next)
             for (size_t d = 0; d < j->ndoc; d++) all[k++] = j->docs[d];
+        double tf = now_ms();
         run_docs(all, total, g_nctx_srv);
+        double tr = now_ms() - tf;
         k = 0;
         pthread_mutex_lock(&bq_mu);
-        for (Job *j = jobs; j; j = j->next) {
+        for (Job *j = jobs, *nx; j; j = nx) {
+            nx = j->next;
             for (size_t d = 0; d < j->ndoc; d++) j->docs[d].lp = all[k++].lp;
             j->done = 1;
+            pthread_cond_signal(&j->cv);
         }
-        pthread_cond_broadcast(&bq_done);
+        bq_st.fwd_ms += tr; bq_st.fwd++; bq_st.docs += total; bq_st.tok += tok; bq_st.jobs += njob;
         pthread_mutex_unlock(&bq_mu);
         free(all);
     }
@@ -2499,34 +3411,64 @@ static void *batcher_main(void *arg) {
 }
 
 static void submit_and_wait(Doc *docs, size_t ndoc) {
-    Job job = { docs, ndoc, 0, NULL };
+    Job job = { docs, ndoc, 0, 0, PTHREAD_COND_INITIALIZER, NULL };
+    for (size_t d = 0; d < ndoc; d++) job.ntok += docs[d].tk.n;
     pthread_mutex_lock(&bq_mu);
     if (bq_tail) bq_tail->next = &job; else bq_head = &job;
     bq_tail = &job;
+    bq_tok += job.ntok;
+    if (t_presub) { bq_presub--; t_presub = 0; }
     pthread_cond_signal(&bq_new);
-    while (!job.done) pthread_cond_wait(&bq_done, &bq_mu);
+    while (!job.done) pthread_cond_wait(&job.cv, &bq_mu);
     pthread_mutex_unlock(&bq_mu);
+    pthread_cond_destroy(&job.cv);
 }
 
 /* ------------------------------------------------------------- HTTP server */
+static int g_keepalive = 1;
+static __thread int t_keep;
 static void http_send(int fd, const char *status, const char *body, size_t blen) {
     char hdr[256];
     int hl = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
-        "Content-Length: %zu\r\nConnection: close\r\n\r\n", status, blen);
-    if (write(fd, hdr, (size_t)hl) < 0) return;
-    if (write(fd, body, blen) < 0) return;
+        "Content-Length: %zu\r\nConnection: %s\r\n\r\n", status, blen,
+        t_keep ? "keep-alive" : "close");
+    struct iovec v[2] = { { hdr, (size_t)hl }, { (void *)body, blen } };
+    int nv = 2; struct iovec *p = v;
+    while (nv) {
+        ssize_t w = writev(fd, p, nv);
+        if (w < 0) { t_keep = 0; return; }
+        while (nv && (size_t)w >= p->iov_len) { w -= (ssize_t)p->iov_len; p++; nv--; }
+        if (nv) { p->iov_base = (char *)p->iov_base + w; p->iov_len -= (size_t)w; }
+    }
 }
 
-static void http_handle(int fd, int use_argmax) {
-    SB req = {0};
+static int hdr_has(const char *h, size_t n, const char *name, const char *tok) {
+    size_t nl = strlen(name), tl = strlen(tok);
+    for (size_t i = 0; i + nl < n; i++)
+        if ((i == 0 || h[i - 1] == '\n') && !strncasecmp(h + i, name, nl))
+            for (size_t j = i + nl; j + tl <= n && h[j] != '\r' && h[j] != '\n'; j++)
+                if (!strncasecmp(h + j, tok, tl)) return 1;
+    return 0;
+}
+
+static void presub_count(void) {
+    if (t_presub) return;
+    pthread_mutex_lock(&bq_mu); bq_presub++; t_presub = 1; pthread_mutex_unlock(&bq_mu);
+}
+static void presub_release(void) {
+    if (!t_presub) return;
+    pthread_mutex_lock(&bq_mu); bq_presub--; t_presub = 0; pthread_cond_signal(&bq_new); pthread_mutex_unlock(&bq_mu);
+}
+
+static int http_handle(int fd, int use_argmax, SB *carry) {
+    SB req = *carry;
+    *carry = (SB){0};
     size_t hdr_end = 0, body_len = 0;
+    t_keep = 0;
     for (;;) {
-        char buf[65536];
-        ssize_t r = read(fd, buf, sizeof buf);
-        if (r <= 0) { free(req.p); return; }
-        sb_put(&req, buf, (size_t)r);
-        if (!hdr_end) {
+        if (req.n) presub_count();
+        if (!hdr_end && req.n) {
             for (size_t i = 3; i < req.n; i++)
                 if (!memcmp(req.p + i - 3, "\r\n\r\n", 4)) { hdr_end = i + 1; break; }
             if (hdr_end) {
@@ -2537,24 +3479,44 @@ static void http_handle(int fd, int use_argmax) {
                     }
                 if (body_len > (64u << 20)) {
                     http_send(fd, "413 Payload Too Large", "{\"error\":\"too large\"}", 21);
-                    free(req.p); return;
+                    free(req.p); return 0;
                 }
             }
         }
         if (hdr_end && req.n >= hdr_end + body_len) break;
+        char buf[65536];
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r <= 0) { free(req.p); return 0; }
+        sb_put(&req, buf, (size_t)r);
     }
-    char method[8] = {0}, path[128] = {0};
-    sscanf(req.p, "%7s %127s", method, path);
+    char method[8] = {0}, path[128] = {0}, ver[16] = {0};
+    sscanf(req.p, "%7s %127s %15s", method, path, ver);
+    t_keep = g_keepalive && (!strcmp(ver, "HTTP/1.1")
+                             ? !hdr_has(req.p, hdr_end, "connection:", "close")
+                             : hdr_has(req.p, hdr_end, "connection:", "keep-alive"));
+    if (t_keep && req.n > hdr_end + body_len)
+        sb_put(carry, req.p + hdr_end + body_len, req.n - hdr_end - body_len);
+    if (!strcmp(method, "GET") && !strcmp(path, "/stats")) {
+        char b[384];
+        pthread_mutex_lock(&bq_mu);
+        int n = snprintf(b, sizeof b, "{\"t_ms\":%.3f,\"forwards\":%zu,\"jobs\":%zu,\"docs\":%zu,"
+                         "\"tokens\":%zu,\"run_docs_ms\":%.3f,\"linger_ms\":%.3f,\"queued_tok\":%zu}",
+                         now_ms(), bq_st.fwd, bq_st.jobs, bq_st.docs, bq_st.tok, bq_st.fwd_ms,
+                         bq_st.wait_ms, bq_tok);
+        pthread_mutex_unlock(&bq_mu);
+        http_send(fd, "200 OK", b, (size_t)n);
+        free(req.p); return t_keep;
+    }
     if (!strcmp(method, "GET")) {
         http_send(fd, "200 OK", "{\"status\":\"ok\"}", 15);
-        free(req.p); return;
+        free(req.p); return t_keep;
     }
     const Adapter *ad = NULL;
     for (size_t i = 0; i < sizeof ADAPTERS / sizeof *ADAPTERS; i++)
         if (!strcmp(path, ADAPTERS[i].route)) ad = &ADAPTERS[i];
     if (strcmp(method, "POST") != 0 || !ad) {
         http_send(fd, "404 Not Found", "{\"error\":\"unknown route\"}", 25);
-        free(req.p); return;
+        free(req.p); return t_keep;
     }
     JW w = { .s = req.p + hdr_end, .n = body_len, .pats = ad->pats,
              .i = 0, .depth = 0, .f = NULL, .nf = 0, .fcap = 0, .err = 0 };
@@ -2569,6 +3531,33 @@ static void http_handle(int fd, int use_argmax) {
             docs[i].txt = w.f[i].txt; docs[i].len = w.f[i].len;
             tokenize((const uint8_t *)docs[i].txt, docs[i].len, &docs[i].tk);
         }
+#if defined(PF_ANE)
+        if (g_ane && w.nf > 0) {
+            AneDoc s_ad[32]; uint8_t s_fl[32];
+            AneDoc *ad = w.nf <= 32 ? s_ad : malloc(w.nf * sizeof *ad);
+            uint8_t *fl = w.nf <= 32 ? s_fl : malloc(w.nf);
+            for (size_t i = 0; i < w.nf; i++) ad[i] = (AneDoc){ docs[i].tk.id, docs[i].tk.n };
+            pthread_mutex_lock(&g_ane_mu);
+            ane_screen_docs(ad, w.nf, fl, NULL);
+            pthread_mutex_unlock(&g_ane_mu);
+            size_t nf = 0;
+            for (size_t i = 0; i < w.nf; i++) if (fl[i]) nf++;
+            if (nf == 0) {
+                presub_release();
+            } else if (nf == w.nf) {
+                submit_and_wait(docs, w.nf);
+            } else {
+                Doc *fd = calloc(nf, sizeof *fd);
+                size_t *fi = malloc(nf * sizeof *fi);
+                for (size_t i = 0, k = 0; i < w.nf; i++)
+                    if (fl[i]) { fd[k] = docs[i]; fi[k++] = i; }
+                submit_and_wait(fd, nf);
+                for (size_t k = 0; k < nf; k++) docs[fi[k]].lp = fd[k].lp;
+                free(fd); free(fi);
+            }
+            if (w.nf > 32) { free(ad); free(fl); }
+        } else
+#endif
         submit_and_wait(docs, w.nf);
         SB out2 = {0};
         size_t pos = 0;
@@ -2591,13 +3580,20 @@ static void http_handle(int fd, int use_argmax) {
 out:
     for (size_t i = 0; i < w.nf; i++) free(w.f[i].txt);
     free(w.f); free(req.p);
+    return t_keep;
 }
 
 static void *conn_main(void *arg) {
     int fd = (int)(intptr_t)arg;
     struct timeval tv = {30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    http_handle(fd, g_argmax_srv);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    t_presub = 1;
+    SB carry = {0};
+    while (http_handle(fd, g_argmax_srv, &carry)) presub_release();
+    presub_release();
+    free(carry.p);
     close(fd);
     return NULL;
 }
@@ -2611,21 +3607,112 @@ static void http_serve(int port, int n_ctx, int use_argmax) {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr = { htonl(INADDR_LOOPBACK) } };
-    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 64)) die("bind/listen failed");
+    if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4096)) die("bind/listen failed");
     fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic)\n", port);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;
+        pthread_mutex_lock(&bq_mu); bq_presub++; pthread_mutex_unlock(&bq_mu);
         spawn(conn_main, (void *)(intptr_t)c, 1);
     }
 }
 
+/* Parallel batch tokenize + parallel batch decode/format helpers */
+typedef struct { Doc *docs; size_t ndoc, blk; } ParTokCtx;
+static void par_tok_fn(void *ctx, size_t b) {
+    ParTokCtx *c = (ParTokCtx *)ctx;
+    size_t d0 = b * c->blk, d1 = d0 + c->blk;
+    if (d1 > c->ndoc) d1 = c->ndoc;
+    for (size_t d = d0; d < d1; d++)
+        tokenize((const uint8_t *)c->docs[d].txt, c->docs[d].len, &c->docs[d].tk);
+}
+typedef struct { Doc *docs; SB *out; size_t ndoc, blk; int json, use_argmax; } ParDecCtx;
+static void par_dec_fn(void *ctx, size_t b) {
+    ParDecCtx *c = (ParDecCtx *)ctx;
+    size_t d0 = b * c->blk, d1 = d0 + c->blk;
+    if (d1 > c->ndoc) d1 = c->ndoc;
+    SB o = {0};
+    for (size_t d = d0; d < d1; d++) {
+        Doc *x = &c->docs[d];
+        if (x->tk.n == 0 && !c->json) {
+            sb_put(&o, x->txt, x->len); sb_put(&o, "\n", 1);
+        } else {
+            Span s_sp[512];
+            Span *sp = x->tk.n < 512 ? s_sp : malloc((x->tk.n + 1) * sizeof *sp);
+            size_t ns = doc_spans(x->txt, x->len, &x->tk, x->lp, c->use_argmax, sp);
+            format_doc_sb(&o, x->txt, x->len, sp, ns, c->json);
+            if (x->tk.n >= 512) free(sp);
+        }
+    }
+    c->out[b] = o;
+}
+
+
+static uint16_t f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000u;
+    int32_t e = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m = (m | 0x800000u) >> (1 - e);
+        return (uint16_t)(s | ((m + 0x1000u) >> 13));
+    }
+    if (e >= 31) return (uint16_t)(s | 0x7BFFu);
+    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x1000u) >> 13));
+}
+
+static void dump_teacher_bin(const char *path, const Doc *docs, size_t ndoc, size_t total_tok) {
+    FILE *f = fopen(path, "wb");
+    if (!f) die("cannot open --dump-teacher output");
+    static char fbuf[1 << 20];
+    setvbuf(f, fbuf, _IOFBF, sizeof fbuf);
+    uint8_t hdr[16];
+    memcpy(hdr, "PFTR0001", 8);
+    uint32_t u_ndoc = (uint32_t)ndoc, u_ntok = (uint32_t)total_tok;
+    memcpy(hdr + 8, &u_ndoc, 4);
+    memcpy(hdr + 12, &u_ntok, 4);
+    fwrite(hdr, 1, 16, f);
+    size_t cap_t = 4096;
+    uint8_t *tags = malloc(cap_t);
+    uint16_t *pr = malloc(cap_t * 9 * sizeof(uint16_t));
+    for (size_t d = 0; d < ndoc; d++) {
+        uint32_t T = (uint32_t)docs[d].tk.n;
+        fwrite(&T, 4, 1, f);
+        if (!T) continue;
+        if (T > cap_t) {
+            cap_t = T;
+            tags = realloc(tags, cap_t);
+            pr = realloc(pr, cap_t * 9 * sizeof(uint16_t));
+        }
+        viterbi(docs[d].lp, (int)T, tags);
+        for (uint32_t t = 0; t < T; t++) {
+            const float *lp = docs[d].lp + (size_t)t * NC;
+            float p_any = 1.0f - expf(lp[0]);
+            if (p_any < 0.0f) p_any = 0.0f;
+            if (p_any > 1.0f) p_any = 1.0f;
+            pr[t * 9 + 0] = f32_to_f16(p_any);
+            for (int k = 0; k < NCAT; k++) {
+                float pk = expf(lp[1 + 4 * k]) + expf(lp[2 + 4 * k]) +
+                           expf(lp[3 + 4 * k]) + expf(lp[4 + 4 * k]);
+                if (pk > 1.0f) pk = 1.0f;
+                pr[t * 9 + 1 + k] = f32_to_f16(pk);
+            }
+        }
+        fwrite(docs[d].tk.id, 4, T, f);
+        fwrite(tags, 1, T, f);
+        fwrite(pr, 2, (size_t)T * 9, f);
+    }
+    free(tags); free(pr);
+    fclose(f);
+}
 
 int main(int argc, char **argv) {
     const char *model_dir = getenv("PF_MODEL") ? getenv("PF_MODEL") : "model";
     int n_ctx = 4096, json = 0, use_argmax = 0, stats = 0, dump = 0;
-    int lines = 0, batch_tok = 16384, serve_port = 0, exact = 0, q8 = -1;
-    const char *file = NULL, *trim = NULL, *calib = NULL;
+    int lines = 0, batch_tok = 0, serve_port = 0, exact = 0, q8 = -1, want_metal = -1, want_hetero = -1, want_ane = -1;
+    const char *file = NULL, *trim = NULL, *calib = NULL, *dump_teacher = NULL, *screen_mode = "strict";
+    float screen_thresh = -1000.0f;
     char *text = NULL; size_t text_len = 0;
     for (int a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--model") && a + 1 < argc) model_dir = argv[++a];
@@ -2635,15 +3722,29 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "--stats")) stats = 1;
         else if (!strcmp(argv[a], "--dump-logprobs")) dump = 1;
         else if (!strcmp(argv[a], "--dump-tokens")) dump = 2;
+        else if (!strcmp(argv[a], "--dump-teacher") && a + 1 < argc) dump_teacher = argv[++a];
         else if (!strcmp(argv[a], "--lines") || !strcmp(argv[a], "-l")) lines = 1;
         else if (!strcmp(argv[a], "--serve") && a + 1 < argc) serve_port = atoi(argv[++a]);
         else if (!strcmp(argv[a], "--linger") && a + 1 < argc) g_linger_us = atoi(argv[++a]) * 1000;
+        else if (!strcmp(argv[a], "--linger-fixed")) g_linger_fixed = 1;
+        else if (!strcmp(argv[a], "--no-keepalive")) g_keepalive = 0;
+        else if (!strcmp(argv[a], "--linger-gap") && a + 1 < argc) g_gap_us = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--dispatch-tok") && a + 1 < argc) g_dispatch_tok = atol(argv[++a]);
         else if (!strcmp(argv[a], "--skip-beta") && a + 1 < argc) g_skip_beta = (float)atof(argv[++a]);
         else if (!strcmp(argv[a], "--trim") && a + 1 < argc) trim = argv[++a];
         else if (!strcmp(argv[a], "--calib") && a + 1 < argc) calib = argv[++a];
         else if (!strcmp(argv[a], "--exact")) exact = 1;
+        else if (!strcmp(argv[a], "--metal")) want_metal = 1;
+        else if (!strcmp(argv[a], "--cpu")) want_metal = 0;
+        else if (!strcmp(argv[a], "--hetero")) want_hetero = 1;
+        else if (!strcmp(argv[a], "--no-hetero")) want_hetero = 0;
         else if (!strcmp(argv[a], "--int8")) q8 = 1;
         else if (!strcmp(argv[a], "--no-int8")) q8 = 0;
+        else if (!strcmp(argv[a], "--no-cache")) g_no_cache = 1;
+        else if (!strcmp(argv[a], "--no-screen")) want_ane = 0;
+        else if (!strcmp(argv[a], "--screen")) want_ane = 1;
+        else if (!strcmp(argv[a], "--screen-mode") && a + 1 < argc) screen_mode = argv[++a];
+        else if (!strcmp(argv[a], "--screen-thresh") && a + 1 < argc) screen_thresh = (float)atof(argv[++a]);
         else if (!strcmp(argv[a], "--batch") && a + 1 < argc) batch_tok = atoi(argv[++a]);
         else if (!strcmp(argv[a], "-f") && a + 1 < argc) file = argv[++a];
         else {
@@ -2654,21 +3755,55 @@ int main(int argc, char **argv) {
             text_len += l; text[text_len] = 0;
         }
     }
+    if (getenv("PF_NO_CACHE") && strcmp(getenv("PF_NO_CACHE"), "0") != 0) g_no_cache = 1;
+    if (getenv("PF_NO_METAL") && strcmp(getenv("PF_NO_METAL"), "0") != 0) want_metal = 0;
+    if (getenv("PF_NO_SCREEN") && strcmp(getenv("PF_NO_SCREEN"), "0") != 0) want_ane = 0;
+    if (getenv("PF_HETERO")) want_hetero = atoi(getenv("PF_HETERO"));
     if (trim && calib) die("--calib needs the full model (drop --trim)");
-    /* int8 experts by default where the default is already near-exact (SME2);
-     * --exact, --calib and non-SME2 chips keep bf16 unless --int8 forces it */
-    if (q8 < 0) q8 = !exact && !calib && sme2_usable();
+#if defined(PF_ANE)
+    if (want_ane < 0) g_ane = !exact && !calib && !dump && !dump_teacher;
+    else              g_ane = want_ane && !exact && !calib && !dump && !dump_teacher;
+#else
+    (void)want_ane; (void)screen_mode; (void)screen_thresh;
+    g_ane = 0;
+#endif
+#if defined(PF_METAL)
+    if (want_metal < 0) g_metal = !exact && !calib && (q8 != 1);
+    else                g_metal = want_metal;
+#else
+    (void)want_metal;
+    g_metal = 0;
+#endif
+    if (batch_tok <= 0) batch_tok = g_metal ? 65536 : 16384;
+    /* Default to full BF16 + FP32 attention (98.05-98.10% exact, 99.8% tag F1) whenever
+     * Metal is active (including auto-routed short CLI & hetero CPU worker). On explicit
+     * --cpu / non-Metal SME2 hosts, keep int8 experts unless --no-int8 or --exact. */
+    if (q8 < 0) q8 = !exact && !calib && sme2_usable() && !g_metal;
     if (q8 && calib) die("--calib needs the bf16 experts (drop --int8)");
     g_q8 = q8;
+    if (trim) trim_read_mask(trim);
     if (serve_port) {
         if (calib) die("--calib is not supported with --serve");
         tk_load(model_dir);
-        model_load(model_dir);
-        if (trim) trim_load(trim);
-        if (g_q8) q8_pack();
-        if (!exact) sme_pack();
-        viterbi_init();
-        engine_init(n_ctx, batch_tok);
+#if defined(PF_ANE)
+        if (g_ane) g_ane = ane_init(model_dir, screen_mode, screen_thresh, 0);
+#endif
+        if (g_metal) {
+            model_load(model_dir, 1);
+            if (g_has_trim) trim_apply();
+            viterbi_init();
+            engine_init(n_ctx, batch_tok < n_ctx ? n_ctx : batch_tok, n_ctx);
+            if (!g_metal) {
+                weights_prepare(model_dir, exact, 1);
+                engine_init(n_ctx, batch_tok < n_ctx ? n_ctx : batch_tok, n_ctx);
+            }
+        } else {
+            int will_pack = (!exact && sme2_usable()) || g_q8;
+            model_load(model_dir, !will_pack);
+            weights_prepare(model_dir, exact, 1);
+            viterbi_init();
+            engine_init(n_ctx, batch_tok < n_ctx ? n_ctx : batch_tok, n_ctx);
+        }
         http_serve(serve_port, n_ctx, use_argmax);
         return 0;
     }
@@ -2697,17 +3832,20 @@ int main(int argc, char **argv) {
     size_t ndoc = 1;
     if (lines) {
         ndoc = 0;
-        for (size_t i = 0; i < text_len; i++) if (text[i] == '\n') ndoc++;
+        for (const char *p = text, *e = text + text_len; (p = memchr(p, '\n', (size_t)(e - p))); p++) ndoc++;
         if (text_len && text[text_len - 1] != '\n') ndoc++;
     }
     Doc *docs = calloc(ndoc ? ndoc : 1, sizeof *docs);
     if (lines) {
         size_t d = 0, start = 0;
-        for (size_t i = 0; i <= text_len; i++)
-            if (i == text_len ? start < i : text[i] == '\n') {
-                docs[d].txt = text + start; docs[d].len = i - start;
-                d++; start = i + 1;
-            }
+        for (;;) {
+            const char *nl = memchr(text + start, '\n', text_len - start);
+            size_t i = nl ? (size_t)(nl - text) : text_len;
+            if (!nl && start >= i) break;
+            docs[d].txt = text + start; docs[d].len = i - start;
+            d++; start = i + 1;
+            if (!nl) break;
+        }
         ndoc = d;
     } else {
         docs[0].txt = text; docs[0].len = text_len;
@@ -2716,27 +3854,113 @@ int main(int argc, char **argv) {
     double t0 = now_ms();
     tk_load(model_dir);
     size_t total_tok = 0;
-    for (size_t d = 0; d < ndoc; d++) {
-        tokenize((const uint8_t *)docs[d].txt, docs[d].len, &docs[d].tk);
-        total_tok += docs[d].tk.n;
+    if (ndoc >= 16) {
+        size_t blk = 32, nb = (ndoc + blk - 1) / blk;
+        ParTokCtx tc = { docs, ndoc, blk };
+        pfor(nb, par_tok_fn, &tc);
+        for (size_t d = 0; d < ndoc; d++) total_tok += docs[d].tk.n;
+    } else {
+        for (size_t d = 0; d < ndoc; d++) {
+            tokenize((const uint8_t *)docs[d].txt, docs[d].len, &docs[d].tk);
+            total_tok += docs[d].tk.n;
+        }
     }
     if (dump == 2) {
         for (size_t d = 0; d < ndoc; d++)
             for (size_t t = 0; t < docs[d].tk.n; t++) printf("%d\n", docs[d].tk.id[t]);
         return 0;
     }
-    model_load(model_dir);
-    if (trim) trim_load(trim);
-    if (g_q8) q8_pack();
-    if (!exact) sme_pack();
-    if (calib && !(g_calib = calloc(NL, sizeof *g_calib))) die("out of memory");
-    viterbi_init();
-    double t1 = now_ms();
-    engine_init(n_ctx, batch_tok);
-    run_docs(docs, ndoc, n_ctx);
-    double t2 = now_ms();
+    /* Optional ANE fast-path PII screener: screens all docs at ~2.0M tok/s and routes
+     * only flagged docs to the 1.5B Metal+SME2 model (clean docs skip model load & forward!). */
+    Doc *run_list = docs;
+    size_t run_ndoc = ndoc, run_tok = total_tok;
+    size_t *flag_idx = NULL;
+    double t1, t2;
+#if defined(PF_ANE)
+    if (g_ane) {
+        g_ane = ane_init(model_dir, screen_mode, screen_thresh, total_tok >= 1536);
+        if (g_ane) {
+            AneDoc *ad = malloc(ndoc * sizeof *ad);
+            uint8_t *fl = malloc(ndoc);
+            for (size_t d = 0; d < ndoc; d++) ad[d] = (AneDoc){ docs[d].tk.id, docs[d].tk.n };
+            ane_screen_docs(ad, ndoc, fl, NULL);
+            size_t nf = 0, ftok = 0;
+            for (size_t d = 0; d < ndoc; d++) if (fl[d]) { nf++; ftok += docs[d].tk.n; }
+            if (nf < ndoc) {
+                run_ndoc = nf;
+                run_tok = ftok;
+                if (nf > 0) {
+                    run_list = calloc(nf, sizeof *run_list);
+                    flag_idx = malloc(nf * sizeof *flag_idx);
+                    for (size_t d = 0, k = 0; d < ndoc; d++)
+                        if (fl[d]) { run_list[k] = docs[d]; flag_idx[k++] = d; }
+                }
+            }
+            free(ad); free(fl);
+        }
+    }
+#endif
+    if (run_ndoc == 0) {
+        t1 = t2 = now_ms();
+    } else {
+        /* Auto-route short CLI inputs (< 512 tok) to cached CPU SME2 (~58 ms vs GPU cold page-faults)
+         * unless --metal was explicitly requested. */
+        if (g_metal && want_metal < 0 && run_tok < 512) g_metal = 0;
+        int eager = (run_tok >= 16384);
+        size_t max_doc_tok = 0;
+        for (size_t dd = 0; dd < run_ndoc; dd++)
+            if (run_list[dd].tk.n > max_doc_tok) max_doc_tok = run_list[dd].tk.n;
+        int eff_cap = batch_tok < n_ctx ? n_ctx : batch_tok;
+        if (run_tok < (size_t)eff_cap) eff_cap = (int)(run_tok ? run_tok : 1);
+        int eff_rope = (int)(max_doc_tok < (size_t)n_ctx ? max_doc_tok : (size_t)n_ctx);
+        if (g_metal) {
+            model_load(model_dir, eager);
+            if (g_has_trim) trim_apply();
+            viterbi_init();
+            engine_init(n_ctx, eff_cap, eff_rope);
+            if (!g_metal) {
+                /* Metal unavailable (e.g. sandbox/older GPU): fall back cleanly to CPU/SME2 */
+                weights_prepare(model_dir, exact, eager);
+                engine_init(n_ctx, eff_cap, eff_rope);
+            } else if (sme2_usable() && !exact && !calib &&
+                       (want_hetero == 1 || (want_hetero < 0 && run_tok >= 32768))) {
+                /* Heterogeneous Metal GPU + CPU SME2: mmap cached SME2 weights lazily (eager=0)
+                 * so CPU pages in concurrently while Metal GPU executes batch 0 (zero startup penalty). */
+                weights_prepare(model_dir, 0, 0);
+                int cpu_cap = 8192 < n_ctx ? n_ctx : 8192;
+                free(R.rc); free(R.rs); free(R.lp); free(R.pos); free(R.sst); free(R.sen); free(g_bids);
+                buf_alloc(cpu_cap);
+                rope_init(eff_rope);
+                g_bids = malloc((size_t)cpu_cap * 4);
+                g_hetero = 1;
+            }
+        } else {
+            int will_pack = (!exact && sme2_usable()) || g_q8;
+            model_load(model_dir, eager && !will_pack);
+            weights_prepare(model_dir, exact, eager);
+            if (calib && !(g_calib = calloc(NL, sizeof *g_calib))) die("out of memory");
+            viterbi_init();
+            engine_init(n_ctx, eff_cap, eff_rope);
+        }
+        t1 = now_ms();
+        run_docs(run_list, run_ndoc, n_ctx);
+        t2 = now_ms();
+        if (flag_idx) {
+            for (size_t k = 0; k < run_ndoc; k++) docs[flag_idx[k]].lp = run_list[k].lp;
+            free(run_list); free(flag_idx);
+        }
+    }
     if (calib) calib_write(calib, total_tok);
 
+    if (dump_teacher) {
+        dump_teacher_bin(dump_teacher, docs, ndoc, total_tok);
+        if (stats) {
+            fprintf(stderr, "dump-teacher %s | %zu docs, %zu tok | forward %.0fms (%.1f tok/s)\n",
+                    dump_teacher, ndoc, total_tok, t2 - t1,
+                    t2 > t1 ? total_tok * 1e3 / (t2 - t1) : 0.0);
+        }
+        return 0;
+    }
     if (dump) {
         for (size_t dd = 0; dd < ndoc; dd++)
             for (size_t t = 0; t < docs[dd].tk.n; t++) {
@@ -2746,11 +3970,35 @@ int main(int argc, char **argv) {
             }
         return 0;
     }
-    for (size_t dd = 0; dd < ndoc; dd++)
-        emit_doc(docs[dd].txt, docs[dd].len, &docs[dd].tk, docs[dd].lp, json, use_argmax);
+    if (ndoc >= 16) {
+        size_t blk = 32, nb = (ndoc + blk - 1) / blk;
+        SB *outs = calloc(nb, sizeof *outs);
+        ParDecCtx dc = { docs, outs, ndoc, blk, json, use_argmax };
+        pfor(nb, par_dec_fn, &dc);
+        for (size_t b = 0; b < nb; b++) {
+            if (outs[b].n) fwrite(outs[b].p, 1, outs[b].n, stdout);
+            free(outs[b].p);
+        }
+        free(outs);
+    } else {
+        for (size_t dd = 0; dd < ndoc; dd++)
+            emit_doc(docs[dd].txt, docs[dd].len, &docs[dd].tk, docs[dd].lp, json, use_argmax);
+    }
     double t3 = now_ms();
 
     if (stats) {
+#if defined(PF_ANE)
+        if (g_ane) ane_print_stats();
+#endif
+#if defined(PF_METAL)
+        if (g_metal && run_ndoc > 0) {
+            metal_print_stats();
+            if (g_hetero)
+                fprintf(stderr, "hetero cpu (%s%s): norm+qkv %.0fms | attn+router %.0fms | experts %.0fms | head %.0fms\n",
+                        g_sme ? "sme2" : "vector", g_q8 ? ", int8 experts" : "", ph_ms[0], ph_ms[1], ph_ms[2], ph_ms[3]);
+        } else
+#endif
+        if (run_ndoc > 0)
         fprintf(stderr, "phases (%s%s): norm+qkv %.0fms | attn+router %.0fms | experts %.0fms | head %.0fms\n",
                 g_sme ? "sme2" : "vector", g_q8 ? ", int8 experts" : "", ph_ms[0], ph_ms[1], ph_ms[2], ph_ms[3]);
         fprintf(stderr,

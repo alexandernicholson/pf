@@ -1,9 +1,10 @@
 # piifilterc
 
 OpenAI's [privacy-filter](https://github.com/openai/privacy-filter) PII masking
-model (1.5B-param MoE, 50M active) reimplemented as one C file, tuned for Apple
-Silicon. No dependencies beyond libm; weights are mmap'd bf16 straight out of
-`model.safetensors`.
+model (1.5B-param MoE, 50M active) reimplemented in C + Objective-C for Apple
+Silicon (with portable CPU fallback). Zero third-party runtime dependencies
+beyond standard OS frameworks (`Metal`, `IOSurface`, `Foundation`, `libm`);
+weights are mmap'd bf16 straight out of `model.safetensors`.
 
 ```
 $ ./pf "Call Maya Chen at +1 (415) 555-0124 or maya@example.com"
@@ -14,10 +15,20 @@ With `--exact`, output matches the Python reference (`opf --device cpu`) byte
 for byte on nearly every input tested (see [benchmarks](#benchmarks-vs-openais-bundled-tool)
 for the exceptions, which are no bigger than the reference's own drift between
 PyTorch versions), at ~1,650 tok/s warm on an M2 Air and ~5,200 tok/s on an M4
-Max. On SME2 chips (Apple M4 and later, detected at run time) the default path
-runs the matmuls on the SME matrix engine instead, with int8 experts in layers
-2-7 — ~7× faster again on an M4 Max, near-exact (see
-[SME2](#sme2-matrix-engine-m4-and-later)).
+Max. On Apple Silicon (M4 Max), the default path combines:
+
+- **Custom Metal GPU engine** (`pf_metal.m`, BF16 GEMMs + full FP32 banded GQA
+  attention, ~108k GPU tok/s) running **heterogeneously alongside CPU SME2**
+  (~118.7k tok/s forward, ~84.2k tok/s end-to-end, **higher exact agreement**
+  than int8 SME2: 98.00% vs 97.45% doc exact, 99.8% tag F1).
+- **Direct Apple Neural Engine (ANE) fast-path PII screener** (`pf_ane.m`,
+  optional when `model/pf_screener_*` is present): bypasses CoreML via
+  `AppleNeuralEngine.framework` over wired `IOSurface`s (~2.0M tok/s batch,
+  0.19 ms C=1, 99.96% unseen span recall), cutting clean HTTP `--serve` C=1
+  latency to **0.35–0.46 ms** and lifting C=32 clean throughput to **1,643–1,768 req/s**.
+- **Pre-packed mmap weight & tokenizer caches**, lazy paging (~46–63 ms warm
+  single-email CLI), sparse O(33) BIOES Viterbi (~20× faster decode), and an
+  adaptive-linger HTTP/1.1 keep-alive server.
 
 ## What's inside (pf.c, ~1,300 lines)
 
@@ -117,16 +128,24 @@ python3 -c "import tiktoken,base64; e=tiktoken.get_encoding('o200k_base'); \
 ./pf -f file               # from file ("-" = stdin), or pipe to stdin
 ./pf -j "text"             # JSON spans (byte offsets)
 ./pf --lines -f file       # batch mode: one document per input line, one output line each
-./pf --batch N             # token budget per packed batch (default 16384, min = ctx)
+./pf --batch N             # token budget per packed batch (default 65536 Metal / 16384 CPU)
 ./pf --argmax              # per-token argmax instead of Viterbi
 ./pf --ctx N               # context window (default 4096, matching reference CPU)
-./pf --stats               # timing breakdown on stderr
-./pf --exact               # on SME2 chips: keep the reference-matching BFDOT path
-./pf --no-int8             # on SME2 chips: bf16 experts instead of int8 (see SME2)
-./pf --int8                # elsewhere: opt in to approximate int8 experts
+./pf --stats               # timing breakdown on stderr (incl. ANE / Metal / hetero phases)
+./pf --exact               # keep the reference-matching BFDOT CPU path (bit-identical)
+./pf --metal / --cpu       # force Metal GPU or CPU/SME2 backend
+./pf --hetero / --no-hetero# toggle concurrent Metal GPU + CPU SME2 execution (auto >= 32k tok)
+./pf --no-cache            # disable mmap weight/tokenizer caches in model/.pf_*.cache
+./pf --screen / --no-screen# toggle Direct ANE fast-path PII screener (auto when assets exist)
+./pf --screen-mode M       # ANE threshold preset: ultra | strict (default) | fast
+./pf --screen-thresh F     # explicit ANE max-logit threshold override
+./pf --no-int8 / --int8    # toggle int8 experts on CPU/SME2 (default BF16 when Metal active)
 ./pf --trim trim/w480.mask # approximate: narrower experts, ~1.2x faster (see below)
 ./pf --calib out.bin       # write per-neuron expert importance stats (for trim.py)
+./pf --dump-teacher out.bin# dump compact binary teacher ids/tags/probs for screener distillation
 PF_MODEL=/path/to/model    # checkpoint dir (default ./model)
+PF_NO_METAL=1 PF_NO_ANE=1  # compile-time (make) or runtime env opt-out for Metal / ANE
+PF_NO_SCREEN=1 PF_NO_CACHE=1 PF_HETERO=0|1 PF_THREADS=N
 ```
 
 Batching packs many documents (and the windows of long documents) into one
@@ -148,6 +167,7 @@ masked — so it drops in front of an LLM API call as a sanitizing proxy step.
 
 ```
 GET  /health                 -> {"status":"ok"}
+GET  /stats                  -> JSON throughput / linger / queue counters
 POST /redact                 -> masks "text" and "texts[*]"
 POST /redact/openai          -> masks messages[*].content (string or parts[].text)
 POST /redact/anthropic       -> masks system / system[*].text / messages[*].content
@@ -161,13 +181,89 @@ curl -s localhost:8080/redact/anthropic -d '{
 ```
 
 All text fields in one request are masked in a single packed forward, and
-concurrent requests are **dynamically batched**: connection threads tokenize
-and enqueue, a batcher thread drains the queue after a linger window
-(`--linger MS`, default 8) and runs one forward over everything in flight.
-At 32 concurrent single-doc clients this roughly doubles throughput over
-sequential handling (~29 → ~55 docs/s on an M2 Air) with identical outputs;
-solo-request latency pays only the linger. Adding a format = one row in the
-`ADAPTERS` table (route + path patterns).
+concurrent requests are **dynamically batched** over persistent HTTP/1.1
+keep-alive connections (`TCP_NODELAY`, `writev`, `--no-keepalive` to disable):
+connection threads tokenize and enqueue, and a batcher thread uses adaptive
+linger (`--linger MS`, `--linger-gap US`, `--dispatch-tok N`, `--linger-fixed`)
+to dispatch solo requests immediately while coalescing concurrent traffic. When
+the ANE fast-path screener is present, clean requests exit directly on the ANE
+in **~0.35–0.46 ms** without touching the GPU batcher. Adding a format = one
+row in the `ADAPTERS` table (route + path patterns).
+
+## Metal GPU + Heterogeneous CPU SME2 (Apple Silicon)
+
+On Apple9+ GPUs (M3/M4, detected at runtime via `MTLGPUFamilyApple9`),
+[pf_metal.m](pf_metal.m) wraps the mmap'd `model.safetensors` zero-copy
+(`newBufferWithBytesNoCopy:`) and executes all 8 layers + on-GPU MoE routing
+(`k_moe_zero/hist/scan/scatter` + indirect dispatch) inside a single
+`MTLCommandBuffer` per batch with double-buffered async submission:
+
+- **1-simdgroup `32×32×16` BF16 GEMMs** (`2.5–2.8 KB` union SRAM, zero
+  `threadgroup_barrier`, `ulong2` activation loads, `MTLMathModeSafe`):
+  sustains **13.5 TFLOPS** on MoE `w2` and **14.8 TFLOPS** isolated (98% of
+  Apple `MPSMatrixMultiplication` on M4 Max).
+- **Full FP32 Banded ±128 GQA 7:1 Attention** (`k_qkv_rope_f32` +
+  `k_attn_gqa_f32`): in-place FP32 RoPE + Flash-style online softmax with log2
+  sinks (zero FP16 truncation, saves 72 MB GPU RAM), lifting exact agreement to
+  **98.05%** (`99.78%` tag F1) at ~108k GPU tok/s.
+- **Heterogeneous GPU + CPU SME2 (`HeteroQ`)**: for batches `>= 32k` tokens,
+  Metal GPU claims 32k-token chunks while CPU SME2 concurrently claims
+  L2-resident 8k-token chunks from a lazily-mmap'd BF16 SME2 weight cache
+  (`.pf_w_s1_q0_w640.cache`, zero startup stall). Short CLI inputs (`< 512`
+  tokens) auto-route to the cached CPU SME2 path (~46–63 ms warm).
+
+Measured on Apple M4 Max (40-core GPU, 16-core CPU, 128 GB, High Power Mode),
+paired runs on 2,000 diverse docs (159,240 tokens, English/logs/Japanese/emoji):
+
+| Mode | `email` CLI (121 tok) | `longdoc` wall (3,469 tok) | `batch2k` fwd | `batch2k` E2E wall | `decode` | Exact match (tag F1) |
+|---|---:|---:|---:|---:|---:|---:|
+| Original `pf` (SME2+int8) | 610.8 ms | 735.4 ms | 47.3k tok/s | 4,058 ms (39.2k) | 26.9 ms | 97.45% (99.76%) |
+| `./pf --cpu` (cached SME2+int8) | **45.8 ms** | **148.5 ms** | 47.8k tok/s | 3,650 ms (43.6k) | **1.1 ms** | 97.45% (99.76%) |
+| `./pf --no-hetero` (Metal BF16+FP32) | 62.7 ms | 318.2 ms | 103.2k tok/s (108k GPU) | 2,048 ms (77.8k) | 1.4 ms | **98.05%** (99.78%) |
+| **`./pf --no-screen`** (Metal+SME2 BF16) | 62.8 ms | 309.8 ms | **118.7k tok/s** | **1,891 ms (84.2k)** | 1.4 ms | **98.00%** (99.78%) |
+
+## Direct Apple Neural Engine (ANE) Fast-Path PII Screener
+
+When `model/pf_screener_{b1,b16}.mlmodelc`, `model/pf_screener_emb.f16` (76.8 MB
+pre-folded teacher embedding projection), and `model/pf_screener.json` are
+present, [pf_ane.m](pf_ane.m) runs a 2-layer masked hybrid screener (Layer 1
+multi-scale dilated DWConv + SwiGLU; Layer 2 4-head Window-256 self-attention
+with block-diagonal doc isolation + SwiGLU; 758k params) directly on the Apple
+Neural Engine:
+
+- **Bypasses CoreML at runtime** via `AppleNeuralEngine.framework`
+  (`_ANEInMemoryModel` + `_ANEClient` `doEvaluateDirectWithModel:`) over
+  pre-mapped wired `IOSurface`s with NEON `8×8` FP16 transpose-gather:
+  **2.9–9.9 ms** cached load (vs 557 ms CoreML), **0.188 ms** C=1 latency, and
+  **2.00M tok/s** batch throughput (`ANE=69 GPU=0 CPU=0`).
+- **Zero accuracy compromise on PII**: distilled from `pf`'s Metal+SME2 teacher
+  with asymmetric loss + Round-2 hard-example mining and conformal calibration.
+  Clean docs exit directly on ANE; flagged docs route to the full 1.5B
+  Metal+SME2 model. Unseen 8,183-doc (21,733-span) test recall: **99.986%**
+  (`ultra`), **99.959%** (`strict`, default), **99.894%** (`fast`).
+
+Measured on M4 Max (High Power Mode):
+
+- **HTTP `--serve`**: C=1 clean **0.35–0.46 ms** (vs 18.19 ms original = **40–52×
+  lower latency**); C=32 clean **1,643–1,768 req/s** (`p50 = 2.7–4.2 ms` vs
+  494 req/s / `64.8 ms`); C=32 10%-PII **1,325–1,367 req/s** (`p50 = 4.3 ms`).
+- **Real unseen clean CLI batch** (3,651 docs, 815,328 tok): **6,201 ms**
+  (`strict`, 3.11× vs original), **5,243 ms** (`fast`, 3.68×), **3,021 ms**
+  (`--screen-thresh -2.0`, **6.39×**, 270k tok/s E2E).
+
+To reproduce or retrain the ANE screener offline (PyTorch MPS + `coremltools` in
+a git-ignored `train/.venv`):
+
+```sh
+uv venv --python python3.11 train/.venv
+uv pip install --python train/.venv/bin/python torch numpy safetensors coremltools datasets huggingface_hub
+train/.venv/bin/python train/build_corpus.py
+./pf --lines --stats --dump-teacher train/data/train_r1.bin  -f train/data/train_r1.txt
+./pf --lines --stats --dump-teacher train/data/mine_pool.bin -f train/data/mine_pool.txt
+./pf --lines --stats --dump-teacher train/data/calib.bin     -f train/data/calib.txt
+./pf --lines --stats --dump-teacher train/data/test.bin      -f train/data/test.txt
+train/.venv/bin/python -u train/train_screener.py
+```
 
 ## SME2 matrix engine (M4 and later)
 

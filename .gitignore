@@ -4,3 +4,7 @@ pf
 pf_fp32
 *.o
 .DS_Store
+train/.venv/
+train/data/
+train/checkpoints/
+train/__pycache__/
