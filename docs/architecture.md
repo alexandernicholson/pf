@@ -19,23 +19,32 @@ attention, 33 BIOES states) with a two-tier Apple Silicon execution engine.
   a flat token stream with per-segment attention bounds and RoPE positions —
   exact due to ±128 banded attention.
 
-## 2. Direct Apple Neural Engine `v3.5` Engram-34 + Decoupled FoK (`pf_ane.m`)
+## 2. Direct Apple Neural Engine `v4` 4L-CCAA + 8-Head Byte-Engram + Decoupled FoK (`pf_ane.m`)
 
-When `model/pf_screener_*` assets are present, `pf_ane.m` runs a **69.0M-param**
-(`1.90M` active ANE backbone + `67.1M` conditional memory) System-1 cascade
+When `model/pf_screener_*` assets are present, `pf_ane.m` runs a **69.4M-param**
+(`2.33M` active ANE backbone + `67.1M` conditional memory) System-1 cascade
 directly on the Apple Neural Engine, bypassing CoreML via
 `AppleNeuralEngine.framework` (`_ANEInMemoryModel` + `_ANEClient`
-`doEvaluateDirectWithModel:`) over pre-mapped wired `IOSurface`s:
+`doEvaluateDirectWithModel:`) over **double-buffered** pre-mapped wired
+`IOSurface`s (`prep(k+1)` overlaps `pred(k)` on GCD, cutting exposed `prep`
+from `110.8 ms → ~3–5 ms` on 815k tokens):
 
-- **Backbone (`ALiBi-CCA`, `C=256`, `FF=512`, `W=256`)**: 2 multi-scale dilated
+- **Backbone (`ALiBi-CCAA`, `C=256`, `FF=512`, `W=256`)**: 2 multi-scale dilated
   depthwise-conv blocks (`GAP_TOK=5` zero-masked for 100% document isolation) +
-  1 4-head Window-256 bidirectional ALiBi self-attention block.
-- **FactorEngram / Chorus Conditional Memory (`66 MiB` lossless INT8 mmap)**:
-  6 bidirectional multiplicative-XOR N-gram hash heads (left-2, right-2, left-3,
-  center-3, right-3, skip-2) over NFKC+lowercased canonical vocab IDs
-  (`200,064 → 144,158`) into a shared `2^20 × 64` table (`pf_screener_engram.q8`),
-  gathered via prefetched ARM NEON SIMD + `8×8` FP16 transpose and injected via
-  64 per-basis contextual gates in Layers 0 and 1.
+  **2 stacked 4-head Window-256 bidirectional ALiBi self-attention blocks** for
+  two-hop multi-token span boundary resolution.
+- **8-Head Token & Byte-Polynomial Engram (`66 MiB` lossless INT8 mmap)**:
+  - `h0..h5`: 6 bidirectional multiplicative-XOR N-gram hash heads (left-2,
+    right-2, left-3, center-3, right-3, skip-2) over NFKC+lowercased canonical
+    vocab IDs (`200,064 → 144,158`).
+  - `h6`: cross-BPE-boundary byte-polynomial 3+3 hash (`arXiv:2607.29065`),
+    capturing patterns like `sk-+proj`, `@gm+ail`, `+1(+415` across subword splits.
+  - `h7`: structural byte-shape trigram (`shape[t-1], shape[t], shape[t+1]`) for
+    OOV generalization on unseen API keys, phones, SSNs, and street addresses.
+  - All 8 heads share one `2^20 × 64` INT8 table (`pf_screener_engram.q8`,
+    backward-compatible with 6-head `v3`/`v3.5`), gathered via prefetched ARM
+    NEON SIMD + `8×8` FP16 transpose and injected via 64 per-basis contextual
+    gates (`FactorEngramGate`) in Layers 0 and 1.
 - **Folded Byte/Orthographic Prior (`0` runtime cost)**: 24 deterministic
   character/script/entropy features folded into `pf_screener_emb.f16` (`98 MiB`)
   at export time.
@@ -44,16 +53,40 @@ directly on the Apple Neural Engine, bypassing CoreML via
     upper bound that bypasses `expf()` on ~85–90% of clean tokens).
   - Channel `33`: Decoupled Type-2 Feeling-of-Knowing (FoK) head reading
     `[norm(h), g0_engram_gates, g1_engram_gates, lg33]` with detached gradients,
-    calibrated on strictly unseen `mine_pool.bin` to predict token-level
-    disagreement (`seg_fok_max <= fok_max_thr`, zero extra `expf()` calls).
+    calibrated on strictly unseen `mine_pool.bin` (`seg_fok_max <= fok_max_thr`,
+    zero extra `expf()` calls).
   - **Clean exit**: confident clean docs/windows exit on ANE (`0` GPU/SME2).
   - **Direct PII exit**: confident PII docs/windows write 33-class log-probs
     directly for CPU BIOES Viterbi (`0` GPU/SME2).
   - **Window-level selective routing + fat-batch tri-engine streaming**:
-    ambiguous long docs defer only merged `±256`-token slices; large batches
-    (`>= 65k` tok) stream 65k-tok chunks on an ANE thread (`AneStreamQ`) while
-    overlapping lazy Metal init and coalescing deferred slices into `>= 32k`-tok
-    fat batches for Metal GPU + CPU SME2.
+    ambiguous long docs defer only merged `±256`-token slices (`--slice-pad N`);
+    large batches (`>= 65k` tok) stream 65k-tok chunks on an ANE thread
+    (`AneStreamQ`) while overlapping lazy Metal init and coalescing deferred
+    slices into `>= 32k`-tok fat batches for Metal GPU + CPU SME2.
+
+## 2.5. HTTP Server, Decision API, Exact `SegCache` & Reversible SSE Proxy (`pf.c`, `pf_proxy.m`)
+
+- **Exact 128-bit Inter-Cascade `SegCache`:** 4-way set-associative cache
+  (4,096 slots, exact token-ID `memcmp` verification) storing BIOES tags +
+  per-category scores per JSON field — turns repeated system prompts and
+  multi-turn conversation prefixes into `~0.09 ms` hits (`5,976 req/s` `C=32`).
+- **Cross-Request ANE Micro-Batcher (`ane_batcher_main`):** packs concurrent
+  HTTP requests into `B=16` ANE direct calls (`0 µs` linger at `C=1`, adaptive
+  `<= 600 µs` under concurrency), preloading both `B=1` and `B=16` graphs.
+- **Cooperative Request Cancellation & Deadline Eviction:** non-blocking
+  `poll()` + `MSG_PEEK` disconnect checks (HTTP/1.1 pipeline-safe) and
+  `X-Request-Timeout-Ms` (`408 Request Timeout`) evict dead/expired jobs before
+  they touch ANE or Metal GPU.
+- **OpenAI Decision API (`POST /v1/moderations`, `POST /v1/decisions`):**
+  batched `input[]`, calibrated 8-category probabilities (`ane_screen_docs_ex`),
+  policies (`allow|redact|block` + `block_categories`), and System-1
+  `tier: "decision_only"` fast-path (`4,012 req/s` uncached).
+- **Reversible Vault & Streaming SSE Reverse Proxy (`pf_proxy.m`):** indexed
+  coreference-preserving placeholders (`<PRIVATE_PERSON_1>`), `POST /rehydrate`,
+  and zero-dependency macOS `NSURLSession` HTTPS forwarding for
+  `POST /v1/chat/completions` & `POST /v1/messages` with a 48-byte carry buffer
+  re-hydrating even LLM-token-split SSE placeholders (`<PRIVATE_` + `PERSON_1>`)
+  in real time.
 
 ## 3. Metal GPU + Heterogeneous CPU SME2 (`pf_metal.m`, `pf.c`)
 

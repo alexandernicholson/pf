@@ -44,14 +44,20 @@
 #define FP16_ONE      0x3C00u
 #define FP16_NEG1E4   0xF0E2u /* -10000.0 in IEEE 754 binary16 */
 
-/* Exact Engram constants shared bit-for-bit with train/screener_v3.py */
+/* Exact Engram constants shared bit-for-bit with train/screener_v3.py & train/screener_v4.py */
 #define ENG_BOS       0u
 #define ENG_EOS       1u
 #define ENG_PAD       2u
+#define ENG_BOS_BYTE  0x11111111u
+#define ENG_EOS_BYTE  0x22222222u
 #define ENG_M1        0x9E3779B97F4A7C15ULL
 #define ENG_M2        0xBF58476D1CE4E5B9ULL
 #define ENG_M3        0x94D049BB133111EBULL
+#define ENG_SEED_BP   0xC6A4A7935BD1E995ULL
+#define ENG_SEED_BR   0x517CC1B727220A95ULL
+#define ENG_SEED_SH   0x9E3779B185EBCA87ULL
 #define ENG_INV_SQRT6 0.4082482904638630f
+#define ENG_INV_SQRT8 0.3535533905932738f
 
 static const uint64_t ENG_SEEDS[6] = {
     0x243F6A8885A308D3ULL, /* h0: left bigram (t-1, t) */
@@ -129,7 +135,8 @@ static struct {
     int version;         /* 1/2 (binary 9-ch) or 3 (Engram + 33-ch Conformal Cascade) */
     int c_dim;           /* 192 or 256 */
     int d_mem;           /* 0 (v1/v2) or 64 (v3) */
-    int n_out;           /* 9 (v1/v2) or 33 (v3) */
+    int n_out;           /* 9 (v1/v2) or 33 (v3) or 34 (v3.5/v4) */
+    int eng_heads;       /* 6 (v3/v3.5) or 8 (v4 byte-polynomial + shape trigram) */
     uint64_t eng_mask;   /* engram_slots - 1 */
     id client;           /* _ANEClient sharedConnection */
     char dir[1024];
@@ -140,6 +147,9 @@ static struct {
     const uint16_t *emb;
     size_t emb_bytes;
     const uint32_t *canon;
+    const uint32_t *pref3;  /* v4: byte-polynomial first-3-byte hash */
+    const uint32_t *suff3;  /* v4: byte-polynomial last-3-byte hash */
+    const uint32_t *shape;  /* v4: structural byte-shape class */
     size_t canon_bytes;
     const EngramRowQ8 *engram;
     size_t engram_bytes;
@@ -416,19 +426,21 @@ int ane_init(const char *model_dir, const char *mode, float custom_thresh,
     fclose(jf);
     jbuf[jn] = 0;
 
-    float ver_f = 2.0f, c_f = 192.0f, dmem_f = 0.0f, nout_f = 9.0f, eslots_f = 1048576.0f;
+    float ver_f = 2.0f, c_f = 192.0f, dmem_f = 0.0f, nout_f = 9.0f, eslots_f = 1048576.0f, eheads_f = 6.0f;
     parse_json_float(jbuf, "version", &ver_f);
     parse_json_float(jbuf, "c_dim", &c_f);
     parse_json_float(jbuf, "d_mem", &dmem_f);
     parse_json_float(jbuf, "n_out", &nout_f);
     parse_json_float(jbuf, "engram_slots", &eslots_f);
+    parse_json_float(jbuf, "engram_heads", &eheads_f);
 
     int c_dim = (int)c_f;
     if (c_dim <= 0 || c_dim > ANE_MAX_C || (c_dim & 7) != 0) return 0;
-    AG.version = (int)ver_f;
-    AG.c_dim   = c_dim;
-    AG.d_mem   = (int)dmem_f;
-    AG.n_out   = (int)nout_f;
+    AG.version   = (int)ver_f;
+    AG.c_dim     = c_dim;
+    AG.d_mem     = (int)dmem_f;
+    AG.n_out     = (int)nout_f;
+    AG.eng_heads = ((int)eheads_f == 8) ? 8 : 6;
     size_t eng_slots = (size_t)eslots_f;
     if (AG.d_mem > 0 && (AG.d_mem != 64 || eng_slots == 0 || (eng_slots & (eng_slots - 1)) != 0)) return 0;
     AG.eng_mask = (uint64_t)(eng_slots - 1);
@@ -473,7 +485,7 @@ int ane_init(const char *model_dir, const char *mode, float custom_thresh,
         char cpath[1200], gpath[1200];
         snprintf(cpath, sizeof cpath, "%s/pf_screener_canon.u32", model_dir);
         snprintf(gpath, sizeof gpath, "%s/pf_screener_engram.q8", model_dir);
-        size_t want_can = (size_t)ANE_VOCAB * sizeof(uint32_t);
+        size_t want_can = (size_t)ANE_VOCAB * sizeof(uint32_t) * (AG.eng_heads == 8 ? 4u : 1u);
         size_t want_eng = eng_slots * sizeof(EngramRowQ8);
         void *m_can = mmap_exact(cpath, want_can);
         void *m_eng = mmap_exact(gpath, want_eng);
@@ -484,6 +496,13 @@ int ane_init(const char *model_dir, const char *mode, float custom_thresh,
             return 0;
         }
         AG.canon = (const uint32_t *)m_can; AG.canon_bytes = want_can;
+        if (AG.eng_heads == 8) {
+            AG.pref3 = AG.canon + (size_t)ANE_VOCAB;
+            AG.suff3 = AG.canon + (size_t)ANE_VOCAB * 2;
+            AG.shape = AG.canon + (size_t)ANE_VOCAB * 3;
+        } else {
+            AG.pref3 = AG.suff3 = AG.shape = NULL;
+        }
         AG.engram = (const EngramRowQ8 *)m_eng; AG.engram_bytes = want_eng;
     }
 
@@ -633,34 +652,57 @@ static void prep_win_fn(void *vctx, size_t b) {
             x_dst[(size_t)c * x_ps + t] = rows[t][c];
 #endif
 
-    /* v3 Bidirectional Multi-Head Engram Lookup + Prefetched NEON INT8->FP16 Gather + 8x8 Transpose */
+    /* v3/v4 Bidirectional Multi-Head Token + Byte-Polynomial Engram Lookup + NEON INT8->FP16 Gather */
     if (ab->p_em && AG.d_mem == 64 && AG.canon && AG.engram) {
-        uint32_t cid[ANE_W];
+        const int nh = AG.eng_heads;
+        const float inv_s = (nh == 8) ? ENG_INV_SQRT8 : ENG_INV_SQRT6;
+        uint32_t cid[ANE_W], p3[ANE_W], s3[ANE_W], sh[ANE_W];
         for (int t = 0; t < ANE_W; t++) {
             int32_t id = w->ids[t];
-            cid[t] = (w->seg[t] >= 0 && id >= 0 && id < ANE_VOCAB) ? AG.canon[id] : ENG_PAD;
+            if (w->seg[t] >= 0 && id >= 0 && id < ANE_VOCAB) {
+                cid[t] = AG.canon[id];
+                if (nh == 8) { p3[t] = AG.pref3[id]; s3[t] = AG.suff3[id]; sh[t] = AG.shape[id]; }
+            } else {
+                cid[t] = ENG_PAD;
+                if (nh == 8) { p3[t] = 0; s3[t] = 0; sh[t] = ENG_PAD; }
+            }
         }
-        uint32_t h_all[ANE_W][6];
+        uint32_t h_all[ANE_W][8];
         const uint64_t mask = AG.eng_mask;
         for (int t = 0; t < ANE_W; t++) {
             int s = w->seg[t];
             if (s < 0) continue;
+            int same_m1 = (t >= 1 && w->seg[t - 1] == s);
+            int same_m2 = (t >= 2 && w->seg[t - 2] == s);
+            int same_p1 = (t + 1 < ANE_W && w->seg[t + 1] == s);
+            int same_p2 = (t + 2 < ANE_W && w->seg[t + 2] == s);
             uint32_t c0  = cid[t];
-            uint32_t cm1 = (t >= 1 && w->seg[t - 1] == s) ? cid[t - 1] : ENG_BOS;
-            uint32_t cm2 = (t >= 2 && w->seg[t - 2] == s) ? cid[t - 2] : ENG_BOS;
-            uint32_t cp1 = (t + 1 < ANE_W && w->seg[t + 1] == s) ? cid[t + 1] : ENG_EOS;
-            uint32_t cp2 = (t + 2 < ANE_W && w->seg[t + 2] == s) ? cid[t + 2] : ENG_EOS;
+            uint32_t cm1 = same_m1 ? cid[t - 1] : ENG_BOS;
+            uint32_t cm2 = same_m2 ? cid[t - 2] : ENG_BOS;
+            uint32_t cp1 = same_p1 ? cid[t + 1] : ENG_EOS;
+            uint32_t cp2 = same_p2 ? cid[t + 2] : ENG_EOS;
             h_all[t][0] = eng_mix2(ENG_SEEDS[0], cm1, c0, mask);
             h_all[t][1] = eng_mix2(ENG_SEEDS[1], c0, cp1, mask);
             h_all[t][2] = eng_mix3(ENG_SEEDS[2], cm2, cm1, c0, mask);
             h_all[t][3] = eng_mix3(ENG_SEEDS[3], cm1, c0, cp1, mask);
             h_all[t][4] = eng_mix3(ENG_SEEDS[4], c0, cp1, cp2, mask);
             h_all[t][5] = eng_mix2(ENG_SEEDS[5], cm1, cp1, mask);
+            if (nh == 8) {
+                uint64_t sm1 = same_m1 ? (uint64_t)s3[t - 1] : (uint64_t)ENG_BOS_BYTE;
+                uint64_t pp1 = same_p1 ? (uint64_t)p3[t + 1] : (uint64_t)ENG_EOS_BYTE;
+                uint64_t hb_l = ENG_SEED_BP ^ (sm1 * ENG_M1) ^ ((uint64_t)p3[t] * ENG_M2) ^ ((uint64_t)s3[t] * ENG_M3);
+                uint64_t hb_r = ENG_SEED_BR ^ ((uint64_t)s3[t] * ENG_M1) ^ (pp1 * ENG_M2);
+                uint64_t hb = ((hb_l ^ hb_r) ^ ((hb_l ^ hb_r) >> 30)) * ENG_M2;
+                h_all[t][6] = (uint32_t)((hb ^ (hb >> 31)) & mask);
+                uint32_t shm1 = same_m1 ? sh[t - 1] : ENG_BOS;
+                uint32_t shp1 = same_p1 ? sh[t + 1] : ENG_EOS;
+                h_all[t][7] = eng_mix3(ENG_SEED_SH, shm1, sh[t], shp1, mask);
+            }
         }
         uint16_t em_rows[ANE_W][64];
         for (int t = 0; t < ANE_W; t++) {
             if (t + 3 < ANE_W && w->seg[t + 3] >= 0) {
-                for (int hd = 0; hd < 6; hd++)
+                for (int hd = 0; hd < nh; hd++)
                     __builtin_prefetch(&AG.engram[h_all[t + 3][hd]], 0, 0);
             }
             if (w->seg[t] < 0) {
@@ -672,9 +714,9 @@ static void prep_win_fn(void *vctx, size_t b) {
 #if defined(__aarch64__)
             float32x4_t acc[16];
             for (int k = 0; k < 16; k++) acc[k] = vdupq_n_f32(0.0f);
-            for (int hd = 0; hd < 6; hd++) {
+            for (int hd = 0; hd < nh; hd++) {
                 const EngramRowQ8 *er = &AG.engram[h[hd]];
-                float sc = f16_to_f32(er->scale_f16) * ENG_INV_SQRT6;
+                float sc = f16_to_f32(er->scale_f16) * inv_s;
                 const int8_t *qp = er->q;
                 for (int blk = 0; blk < 4; blk++) {
                     int8x16_t v8 = vld1q_s8(qp + blk * 16);
@@ -693,9 +735,9 @@ static void prep_win_fn(void *vctx, size_t b) {
             }
 #else
             float acc[64] = {0};
-            for (int hd = 0; hd < 6; hd++) {
+            for (int hd = 0; hd < nh; hd++) {
                 const EngramRowQ8 *er = &AG.engram[h[hd]];
-                float sc = f16_to_f32(er->scale_f16) * ENG_INV_SQRT6;
+                float sc = f16_to_f32(er->scale_f16) * inv_s;
                 for (int d = 0; d < 64; d++) acc[d] += (float)er->q[d] * sc;
             }
             for (int d = 0; d < 64; d++) {
@@ -1147,9 +1189,9 @@ void ane_print_stats(void) {
     double ane_tok  = 100.0 * (double)(AG.total_tok - AG.deferred_tok) / (double)AG.total_tok;
     double tps = AG.total_ms > 0 ? AG.total_tok * 1e3 / AG.total_ms : 0.0;
     if (AG.n_out == 34 && AG.fok_max_thr > -900.0f) {
-        fprintf(stderr, "ane v%d engram-34+fok c=%d (%s, thr=%+.3f, fok<=%+.2f): %zu/%zu clean (%.1f%%) + %zu direct-PII (%.1f%%), %.1f%% tok on ANE | "
+        fprintf(stderr, "ane v%d engram%d-34+fok c=%d (%s, thr=%+.3f, fok<=%+.2f): %zu/%zu clean (%.1f%%) + %zu direct-PII (%.1f%%), %.1f%% tok on ANE | "
                 "ane %.1fms (prep %.1fms + pred %.1fms, %.0f tok/s) | load %.1fms\n",
-                AG.version, AG.c_dim, AG.mode_name, AG.thresh_logit, AG.fok_max_thr,
+                AG.version, AG.eng_heads, AG.c_dim, AG.mode_name, AG.thresh_logit, AG.fok_max_thr,
                 AG.clean_docs, AG.total_docs, skip_doc, AG.direct_docs, dir_doc, ane_tok,
                 AG.total_ms, AG.prep_ms, AG.pred_ms, tps, AG.load_ms);
     } else if (AG.n_out >= ANE_NC) {

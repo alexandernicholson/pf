@@ -4630,7 +4630,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             SB out2 = {0};
             char hdr_id[96];
             int hn = snprintf(hdr_id, sizeof hdr_id,
-                              "{\"id\":\"pf-%s-%llu\",\"model\":\"privacy-filter-v3.5\",\"results\":[",
+                              "{\"id\":\"pf-%s-%llu\",\"model\":\"privacy-filter-v4\",\"results\":[",
                               ad->mode == 1 ? "modr" : "dec", (unsigned long long)seq);
             sb_put(&out2, hdr_id, (size_t)hn);
             for (size_t i = 0; i < w.nf; i++) {

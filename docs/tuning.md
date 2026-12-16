@@ -3,19 +3,23 @@
 ## Complete CLI & Environment Reference
 
 ```text
-# Server (recommended default for production)
-./pf --serve PORT          # HTTP/1.1 keep-alive server on 127.0.0.1:PORT
-./pf --linger MS           # adaptive batcher max linger (ms)
-./pf --linger-gap US       # idle-gap flush trigger (us)
+# Server & Reverse Proxy (recommended default for production)
+./pf --serve PORT          # HTTP/1.1 keep-alive server, Decision API & reverse proxy on 127.0.0.1:PORT
+./pf --upstream URL        # upstream base URL for /v1/chat/completions & /v1/messages
+./pf --linger MS           # Metal adaptive batcher max linger (ms)
+./pf --linger-gap US       # Metal idle-gap flush trigger (us)
+./pf --ane-linger US       # ANE B=16 micro-batcher max linger (us, default 600; 0 at C=1)
 ./pf --dispatch-tok N      # immediate-dispatch token watermark
 ./pf --linger-fixed        # disable adaptive linger
 ./pf --no-keepalive        # disable HTTP/1.1 keep-alive
+./pf --seg-cache / --no-seg-cache # toggle exact 128-bit inter-cascade segment cache (auto in --serve)
 
 # CLI & Batch
 ./pf "text"                # mask single string
 ./pf -f file               # read file ("-" = stdin)
 ./pf -j / --json           # emit JSONL spans with byte offsets
-./pf --lines / -l          # one document per line (packed batching)
+./pf --vault               # emit indexed placeholders (<PRIVATE_PERSON_1>) + JSON vault map
+./pf --lines / -l          # one document per line (packed batching; combine with --seg-cache to dedup)
 ./pf --batch N             # token budget per batch (default 65536 Metal / 16384 CPU)
 ./pf --ctx N               # max context window (default 4096)
 ./pf --argmax              # per-token argmax instead of Viterbi
@@ -27,14 +31,16 @@
 ./pf --hetero / --no-hetero# toggle concurrent Metal GPU + CPU SME2 (auto >= 32k tok)
 ./pf --no-cache            # disable mmap caches in model/.pf_*.cache
 ./pf --screen / --no-screen# toggle Direct ANE cascade (auto when assets exist)
-./pf --screen-mode M       # ANE preset: ultra | strict (default) | fast
+./pf --screen-mode M       # ANE preset: ultra | strict (default) | fast | turbo
 ./pf --screen-thresh F     # override ANE clean-skip logit threshold
+./pf --slice-pad N         # +-token context padding around ANE-flagged long-doc slices (default 256)
 ./pf --direct-margin F     # override direct-PII margin threshold (disables FoK)
 ./pf --no-direct-pii       # clean-skip only on ANE (all flagged docs -> 1.5B)
 ./pf --no-int8 / --int8    # toggle Hadamard INT8 experts on CPU/SME2
 
 # Calibration, Trimming & Distillation
 ./pf --trim trim/w480.mask # narrower experts (~1.2x faster, approximate)
+./pf --case-beta B         # CASE contribution-aware expert skipping (gate * ||W_down||_rms, opt-in)
 ./pf --skip-beta B         # drop low-weight router slots (approximate, default off)
 ./pf --calib out.bin       # dump per-neuron expert importance stats for trim.py
 ./pf --dump-teacher out.bin# dump compact binary teacher ids/tags/probs

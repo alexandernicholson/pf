@@ -1,4 +1,4 @@
-# Training the ANE `v3.5` Engram-34 + Decoupled FoK Cascade
+# Training the ANE `v4` 4L-CCAA + 8-Head Byte-Engram + Decoupled FoK Cascade
 
 Prebuilt weights are available on Hugging Face at
 [`ctrltokyo/privacy-filter-ane-engram`](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram):
@@ -57,6 +57,19 @@ and trains the decoupled 34th FoK channel on strictly unseen `mine_pool.bin`:
 ```sh
 PYTHONPATH=train train/.venv/bin/python -u train/build_artdistill_v35.py
 PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v35.py
+```
+
+## 4. Warm-Start `v4` (`4L CCAA` + 8-Head Byte-Polynomial Engram + `ArtDistill v4`, ~22 min)
+
+Generates 36,000 targeted counterfactual documents attacking `secret` +
+lookalikes, multi-clause addresses, global/CJK names, and dense multi-entity
+logs/JSON, warm-starts from `screener_v35_final.pt` with an identity-initialized
+4th ALiBi attention layer (`b3`), trains 3 pruned Stage-1 epochs + 8 Stage-2 FoK
+epochs on strictly unseen `mine_pool.bin`, and exports `model/v4/`:
+
+```sh
+PYTHONPATH=train train/.venv/bin/python -u train/build_artdistill_v4.py
+PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v4.py
 ```
 
 Exported runtime assets land in `model/v35/` — move them into `model/`:

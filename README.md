@@ -4,27 +4,29 @@ High-throughput C + Objective-C implementation of OpenAI's
 [privacy-filter](https://github.com/openai/privacy-filter) (1.5B-param MoE,
 50M active) with zero third-party runtime dependencies. On Apple Silicon, `pf`
 automatically combines **Direct Apple Neural Engine (ANE)**, **custom Metal
-GPU**, and **CPU SME2** execution into a two-tier conformal cascade — falling
-back cleanly to portable SIMD (`NEON`, `AVX2`, or scalar C) on any host.
+GPU**, and **CPU SME2** execution into a two-tier conformal cascade — with a
+built-in **OpenAI/Anthropic reversible privacy proxy**, **OpenAI Decision API**,
+and portable SIMD (`NEON`, `AVX2`, or scalar C) fallback on any host.
 
 ## System Architecture
 
 ```mermaid
 flowchart TB
-    IN["HTTP /redact, /redact/openai, /redact/anthropic or CLI Input"]:::io
+    IN["HTTP Server (/redact, /v1/decisions, /v1/moderations, /v1/chat/completions, /v1/messages) or CLI"]:::io
     TOK["o200k_base Tokenizer (cached BPE, bit-exact with tiktoken)"]:::io
+    SC{"Exact 128-bit SegCache (4-way, 0.09 ms hit)"}:::cache
 
-    subgraph T1 ["Tier 1: Apple Neural Engine (Direct AppleNeuralEngine.framework, ~1.0M tok/s)"]
+    subgraph T1 ["Tier 1: Apple Neural Engine (Double-Buffered Direct ANE + B=16 Micro-Batcher)"]
         direction LR
-        ENG["Engram 6-Head N-Gram Memory (67.1M INT8 mmap, NEON gather)"]:::mem
-        ANE["3L ALiBi-CCA + FactorEngram + 33-Class BIOES + 34th FoK Head"]:::ane
+        ENG["8-Head Token + Byte-Polynomial Engram (67.1M INT8 mmap, NEON gather)"]:::mem
+        ANE["4L ALiBi-CCAA + FactorEngram + 33-Class BIOES + 34th Decoupled FoK"]:::ane
         ENG --> ANE
     end
 
-    DEC{"Conformal Cascade Gate (Clean Logit + Type-2 FoK)"}:::gate
+    DEC{"Conformal Cascade Gate (Clean Logit + Type-2 FoK + Cancellation)"}:::gate
 
-    CLEAN["Clean Fast-Exit (0.53 ms HTTP, 0 GPU/CPU)"]:::clean
-    DIRPII["Direct ANE 33-Class PII (0 GPU/CPU)"]:::direct
+    CLEAN["Clean Fast-Exit (0.64 ms HTTP, 0 GPU/CPU)"]:::clean
+    DIRPII["Direct ANE 33-Class PII / Decision-Only (0 GPU/CPU)"]:::direct
 
     subgraph T2 ["Tier 2: 1.5B MoE Heavy Path (Only Ambiguous +/-256-Tok Slices)"]
         direction LR
@@ -32,14 +34,16 @@ flowchart TB
         SME["CPU SME2 BF16 / Portable SIMD (Concurrent HeteroQ / Fallback)"]:::cpu
     end
 
-    VIT["Sparse O(33) BIOES Viterbi + Span Redaction"]:::out
-    OUT["Redacted JSON / Text Output"]:::io
+    VIT["Sparse O(33) BIOES Viterbi + Optional Reversible Vault (<PRIVATE_PERSON_1>)"]:::out
+    OUT["Redacted JSON / Decision API / Streaming SSE Re-Hydrated Upstream Proxy"]:::io
 
-    IN --> TOK --> ENG
-    TOK --> ANE
+    IN --> TOK --> SC
+    SC -->|"Cache hit"| VIT
+    SC -->|"Miss"| ENG
+    SC -->|"Miss"| ANE
     ANE --> DEC
     DEC -->|"Confident clean"| CLEAN --> OUT
-    DEC -->|"Confident PII (FoK pass)"| DIRPII --> VIT
+    DEC -->|"Confident PII (FoK pass) or tier=decision_only"| DIRPII --> VIT
     DEC -->|"Ambiguous slices (coalesced >=32k tok)"| GPU
     DEC -->|"Ambiguous slices (hetero / fallback)"| SME
     GPU --> VIT
@@ -47,6 +51,7 @@ flowchart TB
     VIT --> OUT
 
     classDef io fill:#F1F5F9,stroke:#94A3B8,color:#1E293B,stroke-width:1.5px
+    classDef cache fill:#FEF9C3,stroke:#EAB308,color:#1E293B,stroke-width:1.5px
     classDef mem fill:#F3E8FF,stroke:#C084FC,color:#1E293B,stroke-width:1.5px
     classDef ane fill:#E8F4FD,stroke:#60A5FA,color:#1E293B,stroke-width:1.5px
     classDef gate fill:#FFF4E5,stroke:#FBBF24,color:#1E293B,stroke-width:1.5px
@@ -61,77 +66,84 @@ flowchart TB
 
 ## Latest Benchmarks (Apple M4 Max, High Power Mode)
 
-Measured end-to-end vs original CPU `pf` (`pf_orig`, SME2+int8) and OpenAI's
-bundled PyTorch `opf` (~244 tok/s, ~2 docs/s). See
-[docs/benchmarks.md](docs/benchmarks.md) for historical M2 Air, CPU, and
-`v1 → v2 → v3 → v3.5` progression numbers.
+Paired end-to-end measurements comparing `v4` (`4L CCAA + 8-Head Byte-Polynomial
+Engram + Decoupled FoK`) against original CPU `pf` (`pf_orig`, SME2+int8). HTTP
+rows below are **100% unique uncached requests (`--no-seg-cache`)** unless noted.
+See [docs/benchmarks.md](docs/benchmarks.md) for historical M2 Air, CPU, and
+`v1 → v2 → v3 → v3.5 → v4` progression numbers.
 
-| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.96%` F1)** | `./pf --screen-mode fast` (`99.91%` F1) |
-|---|---:|---:|---:|---:|
-| **HTTP `C=1` clean** | `17.68 ms` | `7.49 ms` | **`0.53 ms` (`33×`)** | **`0.54 ms` (`33×`)** |
-| **HTTP `C=32` clean** | `465 req/s` (`p50 67.7 ms`) | `936 req/s` (`33.9 ms`) | **`2,369 req/s` (`p50 5.8 ms`, `5.09×`)** | **`2,600 req/s` (`p50 7.3 ms`, `5.59×`)** |
-| **HTTP `C=32` 10%-PII** | `478 req/s` (`p50 65.7 ms`) | `925 req/s` (`34.3 ms`) | **`2,035 req/s` (`p50 5.6 ms`, `4.26×`)** | **`2,206 req/s` (`p50 6.9 ms`, `4.62×`)** |
-| **CLI 0% PII (2k docs)** | `3,648 ms` (`39k tok/s`) | `1,699 ms` (`83k`) | **`953 ms` (`148k`, `3.83×`, `100%` F1)** | **`777 ms` (`182k`, `4.69×`, `100%` F1)** |
-| **CLI 10% PII (2k docs)** | `3,716 ms` (`F1 96.37%`) | `1,756 ms` (`F1 96.50%`) | **`1,083 ms` (`133k`, `3.43×`, `F1 96.68%`)** | **`904 ms` (`159k`, `4.11×`, `F1 97.23%`)** |
-| **CLI 50% PII (2k docs)** | `4,122 ms` (`FN=13`) | `1,922 ms` (`FN=12`) | **`1,540 ms` (`101k`, `2.68×`, `FN=11`)** | **`1,484 ms` (`105k`, `2.78×`, `FN=11`)** |
-| **CLI `batch_2k` (70% PII)** | `4,058 ms` (`97.45%` ex) | `1,891 ms` (`98.00%` ex) | **`1,694 ms` (`94k`, `97.85%` ex, `99.76%` F1)** | **`1,698 ms` (`94k`, `97.90%` ex)** |
-| **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | **`3,174 ms` (`257k`, `6.07×`)** | **`2,930 ms` (`278k`, `6.57×`; `thr 0`: `1,842 ms` / `10.46×`)** |
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`v4 strict`, `99.965%` F1)** | `./pf --screen-mode fast` (`99.915%` F1) | `./pf --screen-mode turbo` (`99.797%` F1) |
+|---|---:|---:|---:|---:|---:|
+| **HTTP `C=1` clean** | `17.56 ms` | `7.58 ms` | **`0.66 ms` (`26.6×`)** | **`0.64 ms` (`27.4×`)** | **`0.64 ms` (`27.4×`)** |
+| **HTTP `C=32` clean (uncached)** | `483 req/s` (`65.5 ms`) | `927 req/s` (`34.3 ms`) | **`2,290 req/s` (`3.3 ms`, `4.74×`)** | **`2,562 req/s` (`3.6 ms`, `5.30×`)** | **`2,949 req/s` (`3.2 ms`, `6.11×`)** |
+| **HTTP `C=32` 10%-PII (uncached)** | `452 req/s` (`68.2 ms`) | `936 req/s` (`33.6 ms`) | **`1,819 req/s` (`3.7 ms`, `4.02×`)** | **`2,047 req/s` (`3.5 ms`, `4.53×`)** | **`2,272 req/s` (`3.6 ms`, `5.03×`)** |
+| **HTTP `C=32` `/v1/decisions` (`ane`)** | `452 req/s` (`68.2 ms`) | `881 req/s` (`35.8 ms`) | **`3,406 req/s` (`9.4 ms`, `7.54×`)** | **`4,012 req/s` (`6.5 ms`, `8.88×`)** | **`3,490 req/s` (`9.6 ms`, `7.72×`)** |
+| **HTTP `C=32` multi-turn (`SegCache`)** | `452 req/s` (`68.2 ms`) | `5,620 req/s` (`1.7 ms`) | **`5,976 req/s` (`1.2 ms`, `13.2×`)** | **`5,736 req/s` (`1.6 ms`, `12.7×`)** | **`5,806 req/s` (`1.6 ms`, `12.8×`)** |
+| **CLI 0% PII (2k docs)** | `3,670 ms` (`39k tok/s`) | `1,828 ms` (`77k`) | **`997 ms` (`142k`, `3.68×`)** | **`1,063 ms` (`133k`, `3.45×`)** | **`921 ms` (`153k`, `3.98×`)** |
+| **CLI 10% PII (2k docs)** | `4,041 ms` (`36k tok/s`) | `1,846 ms` (`78k`) | **`1,120 ms` (`129k`, `3.61×`)** | **`993 ms` (`145k`, `4.07×`)** | **`983 ms` (`147k`, `4.11×`)** |
+| **CLI 50% PII (2k docs)** | `3,994 ms` (`39k tok/s`) | `1,853 ms` (`84k`) | **`1,535 ms` (`102k`, `2.60×`)** | **`1,747 ms` (`89k`, `2.29×`)** | **`1,576 ms` (`99k`, `2.53×`)** |
+| **Unseen Real Clean (815k tok)** | `19,744 ms` (`41k`) | `9,719 ms` (`84k`) | **`3,848 ms` (`212k`, `5.13×`)** | **`3,193 ms` (`255k`, `6.18×`)** | **`2,983 ms` (`273k`, `6.62×`)** |
 
 - **Zero accuracy compromise:** `--no-screen` Metal BF16+FP32 achieves higher
   exact agreement than `pf_orig` (`98.00%` vs `97.45%`); `--exact` is
   bit-identical to the reference CPU path.
-- **Long-doc window routing:** On a 13.6k-token haystack with 1 buried email,
-  `pf` skips **79.3%** of tokens inside the single flagged document (`3.46×`
-  faster GPU) with character-identical output.
+- **Direct ANE PII fast-exit (`v4`):** Unseen `test.bin` (8,183 docs, 21,733
+  spans) reaches **`99.965%` F1** in `strict` (`+72%` more direct-PII than
+  `v3.5`), **`99.915%`** in `fast`, and **`99.797%`** in `turbo` (`48.9%` of
+  all 55%-PII docs resolved 100% on ANE).
 
-## Quick Start (HTTP Server — Recommended Default)
+## Quick Start (HTTP Server & Reverse Proxy — Recommended Default)
 
-### 1. Build & Fetch Weights
+### 1. One-Command Build & Model Setup
+
+`make setup` builds `./pf`, downloads `openai/privacy-filter` +
+`o200k_base.tiktoken`, and on Apple Silicon automatically fetches our prebuilt
+`v4` ANE Engram cascade from
+[ctrltokyo/privacy-filter-ane-engram](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram)
+(uses `hf` if installed, or pure `curl` with zero Python dependencies):
 
 ```sh
-make
-mkdir -p model
-
-# Base 1.5B teacher checkpoint + o200k_base tokenizer (openai/privacy-filter)
-curl -L https://huggingface.co/openai/privacy-filter/resolve/main/original/config.json -o model/config.json
-curl -L https://huggingface.co/openai/privacy-filter/resolve/main/original/model.safetensors -o model/model.safetensors
-python3 -c "import tiktoken,base64; e=tiktoken.get_encoding('o200k_base'); \
-  open('model/o200k_base.tiktoken','wb').writelines(base64.b64encode(t)+b' '+str(r).encode()+b'\n' \
-  for t,r in sorted(e._mergeable_ranks.items(),key=lambda kv:kv[1]))"
-
-# Prebuilt v3.5 ANE Engram-34+FoK cascade weights (~172 MiB, auto-detected on Apple Silicon)
-hf download ctrltokyo/privacy-filter-ane-engram --local-dir model --exclude README.md
+make setup
 ```
 
-*(Hosted at [ctrltokyo/privacy-filter-ane-engram](https://huggingface.co/ctrltokyo/privacy-filter-ane-engram);
-`pf` works without it on non-ANE / Linux hosts, or see
-[docs/training.md](docs/training.md) to train your own.)*
+*(Or install via Homebrew formula: `brew install --HEAD Formula/pf.rb && pf-setup --no-build`. Non-Apple-Silicon / Linux hosts automatically skip ANE weights and run on SIMD CPU.)*
 
-### 2. Run the HTTP/1.1 Redaction Server
-
-Loads weights once, pins them, and serves persistent HTTP/1.1 keep-alive
-connections with adaptive dynamic batching — drop it directly in front of any
-LLM API call as a local sanitizing proxy:
+### 2. Run the HTTP/1.1 Server, Decision API, or Reversible LLM Proxy
 
 ```sh
 ./pf --serve 8080
 ```
 
 ```sh
-# Drop-in Anthropic / OpenAI proxy or generic JSON redaction
-curl -s localhost:8080/redact/anthropic -d '{
-  "model":"claude-sonnet-4-6",
-  "messages":[{"role":"user","content":"my api key is sk-live-99fKq2"}]}'
-# -> ... "content":"my api key is <SECRET>" ...
+# 1. Drop-in Reversible OpenAI / Anthropic Reverse Proxy (streams SSE with real-time re-hydration!)
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1  # redacts outbound, re-hydrates inbound JSON & SSE chunks
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080  # forwards x-api-key + anthropic-version verbatim
+
+# 2. OpenAI-compatible Decision / Guardrail API (batched input[], policies, System-1 decision_only)
+curl -s localhost:8080/v1/decisions -d '{
+  "input": ["Normal tech question", "My API key is sk-live-99fKq2"],
+  "policy": "redact", "block_categories": ["secret"], "include_redacted": true}'
+
+# 3. Reversible Vault Redaction + Re-hydration
+curl -s "localhost:8080/redact?vault=1" -d '{"text":"Email Maya Chen at maya@example.com"}'
+# -> {"text":"Email <PRIVATE_PERSON_1> at <PRIVATE_EMAIL_1>","vault":{"<PRIVATE_PERSON_1>":"Maya Chen","<PRIVATE_EMAIL_1>":"maya@example.com"}}
 ```
 
 | Endpoint | Behavior |
 |---|---|
-| `POST /redact` | Masks `"text"` and `"texts[*]"` |
-| `POST /redact/openai` | Masks `messages[*].content` (string or `parts[].text`) |
-| `POST /redact/anthropic` | Masks `system` / `system[*].text` / `messages[*].content` |
-| `GET /health` | `{"status":"ok"}` |
-| `GET /stats` | JSON throughput, linger, and queue counters |
+| `POST /redact` | Masks `"text"` / `"texts[*]"` (add `?vault=1` or `"vault":true` for indexed placeholders + `"vault"` map) |
+| `POST /redact/openai` | Masks `messages[*].content` (string or `parts[].text`; supports `?vault=1`) |
+| `POST /redact/anthropic` | Masks `system` / `system[*].text` / `messages[*].content` (supports `?vault=1`) |
+| `POST /rehydrate` | Restores indexed `<PRIVATE_*_N>` placeholders using a `"vault"` map in O(N) C |
+| `POST /v1/moderations` | OpenAI Moderations-compatible batch endpoint (`input: string \| string[]` → `flagged`, `categories`, `category_scores`) |
+| `POST /v1/decisions` | Guardrail Decision API (`decision: allow\|redact\|block`, `tier: cache\|ane\|ane_direct\|moe`, `tier="decision_only"`, `block_categories`, optional `include_redacted` / `include_spans`) |
+| `POST /v1/chat/completions` | Transparent reversible OpenAI reverse proxy (forwards to `--upstream`, default `https://api.openai.com`, re-hydrates JSON & token-split SSE chunks!) |
+| `POST /v1/messages` | Transparent reversible Anthropic reverse proxy (forwards to `--upstream`, default `https://api.anthropic.com`, re-hydrates JSON & SSE chunks!) |
+| `GET /health`, `GET /stats` | Health check and live JSON counters (`forwards`, `ane_batches`, `seg_cache_hits`, `cancelled`, `timed_out`, `decisions`) |
+
+All HTTP routes support **exact 128-bit `SegCache`** (`--no-seg-cache` to disable),
+**cooperative client-disconnect cancellation**, and **`X-Request-Timeout-Ms`**
+deadline eviction (`408 Request Timeout`) before work reaches ANE or Metal GPU.
 
 ### 3. Quick CLI Example
 
@@ -140,12 +152,13 @@ $ ./pf "Call Maya Chen at +1 (415) 555-0124 or maya@example.com"
 Call <PRIVATE_PERSON> at <PRIVATE_PHONE> or <PRIVATE_EMAIL>
 ```
 
-Batch-redact newline-delimited files with packed streaming (`--lines`) or emit
-JSON byte-offset spans (`-j`):
+Batch-redact newline-delimited files (`--lines`), emit JSON byte-offset spans
+(`-j`), or emit indexed reversible vault JSON (`--vault`):
 
 ```sh
 ./pf --lines -f corpus.txt > redacted.txt
 ./pf -j "Email maya@example.com"
+./pf --vault "Tell Maya Chen to email maya@example.com"
 ```
 
 ## Automatic Hardware Defaults
@@ -155,7 +168,7 @@ the fastest accurate configuration automatically:
 
 | Host | Default Runtime Path |
 |---|---|
-| **Apple M4+ (macOS)** | Direct ANE `v3.5` cascade (if assets present) + Metal BF16/FP32 GPU + concurrent CPU SME2 (`>= 32k` tok) + cached SME2 for short CLI (`< 512` tok) |
+| **Apple M4+ (macOS)** | Direct ANE `v4` cascade (if assets present) + Metal BF16/FP32 GPU + concurrent CPU SME2 (`>= 32k` tok) + cached SME2 for short CLI (`< 512` tok) |
 | **Apple M3 (macOS)** | Direct ANE cascade (if present) + Metal BF16/FP32 GPU |
 | **Apple M1 / M2 (macOS)** | Direct ANE cascade (if present) + NEON `BFDOT` CPU (`--int8` opt-in) |
 | **Linux (x86-64 / Graviton)** | `AVX2+FMA` or `NEON+BFDOT` (or scalar C) + pthread pool (`cc -O3 -std=c11 -march=native -pthread -o pf pf.c -lm`) |
@@ -163,21 +176,23 @@ the fastest accurate configuration automatically:
 ## Common Flags
 
 ```text
-./pf --serve 8080          # start HTTP/1.1 keep-alive redaction server
-./pf --lines -f file       # packed batch mode (one document per line)
+./pf --serve 8080          # start HTTP/1.1 server, Decision API & reverse proxy
+./pf --upstream URL        # custom upstream base URL for /v1/chat/completions & /v1/messages
+./pf --lines -f file       # packed batch mode (one document per line; add --seg-cache to dedup)
 ./pf -j "text"             # JSONL output with byte offsets
+./pf --vault "text"        # indexed placeholders (<PRIVATE_PERSON_1>) + JSON vault map
 ./pf --stats               # print ANE / Metal / SME2 timing breakdown on stderr
-./pf --screen-mode M       # ANE preset: ultra | strict (default) | fast
+./pf --screen-mode M       # ANE preset: ultra | strict (default) | fast | turbo
 ./pf --no-screen           # bypass ANE cascade (always run full 1.5B model)
 ./pf --exact               # bit-identical reference-matching BFDOT CPU path
 ```
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — Direct ANE `v3.5` Engram-34+FoK cascade, Metal BF16+FP32 GPU kernels, SME2 & INT8 kernels, tokenizer, and sparse BIOES Viterbi.
-- [docs/benchmarks.md](docs/benchmarks.md) — Full M4 Max progression (`v1 → v2 → v3 → v3.5`), unseen `test.bin` F1/recall tables, historical M2 Air & CPU `opf` benchmarks.
-- [docs/training.md](docs/training.md) — Offline distillation & `ArtDistill` reproduction for the `v3.5` ANE cascade.
-- [docs/tuning.md](docs/tuning.md) — Complete CLI/env reference, portability builds, and approximate modes (`--trim`, `--skip-beta`, `--int8`).
+- [docs/architecture.md](docs/architecture.md) — Direct ANE `v4` 4L-CCAA + 8-head Byte-Polynomial Engram cascade, double-buffered `IOSurface` pipelining, `AneBatcher`, `SegCache`, reversible SSE proxy, Metal BF16+FP32 GPU, and SME2 kernels.
+- [docs/benchmarks.md](docs/benchmarks.md) — Full M4 Max progression (`v1 → v2 → v3 → v3.5 → v4`), unseen `test.bin` F1/recall tables, `CASE` vs `--skip-beta`, `--slice-pad` study, and historical M2 Air & CPU `opf` benchmarks.
+- [docs/training.md](docs/training.md) — Offline distillation & `ArtDistill` reproduction for the `v4` ANE cascade.
+- [docs/tuning.md](docs/tuning.md) — Complete CLI/env reference, portability builds, and approximate modes (`--trim`, `--case-beta`, `--skip-beta`, `--slice-pad`, `--int8`).
 
 Categories: `account_number`, `private_address`, `private_date`,
 `private_email`, `private_person`, `private_phone`, `private_url`, `secret`.

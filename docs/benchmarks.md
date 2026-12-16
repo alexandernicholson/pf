@@ -1,6 +1,6 @@
 # Benchmarks & Historical Progression
 
-## 1. Apple M4 Max (High Power Mode) — Full `v1 → v2 → v3 → v3.5` Progression
+## 1. Apple M4 Max (High Power Mode) — Full `v1 → v2 → v3 → v3.5 → v4` Progression
 
 Machine: MacBook Pro M4 Max (12P+4E CPU cores, 2× SME2, 40-core Apple9 GPU,
 16-core ANE, 128 GB unified memory, High Power Mode). `pf_orig` is the original
@@ -20,7 +20,22 @@ SME2+int8 CPU implementation prior to Metal, caching, and ANE work.
 | **Unseen Real Clean (815k tok)** | `19,265 ms` (`42k`) | `8,855 ms` (`92k`) | `6,201 ms` strict (`3.11×`) | `5,680 ms` strict / `4,268 ms` fast | `3,108 ms` strict / `1,512 ms` thr 0 | **`3,174 ms` strict (`6.07×`) / `2,930 ms` fast (`6.57×`) / `1,842 ms` thr 0 (`10.46×`)** |
 
 - **Long-doc window-level selective routing** (13,623-tok haystack with 1 buried email): **79.3% of tokens skipped inside a single flagged doc** (`Metal GPU 151.6 ms → 43.8 ms`, `3.46×`), 100% character-identical to `--no-screen`.
-- **Direct `_ANEClient` raw throughput** (`B=16`, 4,096 tok/call): `v3` FP16 `4.066 ms` (`1.01M tok/s`) / M4 W8A8 `3.456 ms` (`1.19M tok/s`); `v3.5` (34-ch + FoK) FP16 `4.480 ms` (`0.91M tok/s`, `B=1` `0.302 ms`).
+- **Direct `_ANEClient` raw throughput** (`B=16`, 4,096 tok/call): `v3` FP16 `4.066 ms` (`1.01M tok/s`) / M4 W8A8 `3.456 ms` (`1.19M tok/s`); `v3.5` (34-ch + FoK) FP16 `4.480 ms` (`0.91M tok/s`, `B=1` `0.302 ms`); `v4` (`4L CCAA C=256`, 8-head Byte-Polynomial Engram) FP16 `6.114 ms` (`0.67M tok/s`, `B=1` `0.391 ms`).
+
+### `v4` Paired High Power Mode Summary (Track 1 + Track 2: Double-Buf ANE, `AneBatcher`, `SegCache`, OpenAI Decision API)
+
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` | **`v4 strict` (`99.965%` F1)** | `v4 fast` (`99.915%` F1) | `v4 turbo` (`99.797%` F1) |
+|---|---:|---:|---:|---:|---:|
+| **HTTP `C=1` clean** | `17.56 ms` | `7.58 ms` | **`0.66 ms` (`26.6×`)** | **`0.64 ms` (`27.4×`)** | **`0.64 ms` (`27.4×`)** |
+| **HTTP `C=32` clean (uncached)** | `483 req/s` (`65.5 ms`) | `927 req/s` (`34.3 ms`) | **`2,290 req/s` (`3.3 ms`, `4.74×`)** | **`2,562 req/s` (`3.6 ms`, `5.30×`)** | **`2,949 req/s` (`3.2 ms`, `6.11×`)** |
+| **HTTP `C=32` 10%-PII (uncached)** | `452 req/s` (`68.2 ms`) | `936 req/s` (`33.6 ms`) | **`1,819 req/s` (`3.7 ms`, `4.02×`)** | **`2,047 req/s` (`3.5 ms`, `4.53×`)** | **`2,272 req/s` (`3.6 ms`, `5.03×`)** |
+| **HTTP `C=32` `/v1/decisions` (`ane`)** | `452 req/s` (`68.2 ms`) | `881 req/s` (`35.8 ms`) | **`3,406 req/s` (`9.4 ms`, `7.54×`)** | **`4,012 req/s` (`6.5 ms`, `8.88×`)** | **`3,490 req/s` (`9.6 ms`, `7.72×`)** |
+| **HTTP `C=32` multi-turn (`SegCache`)** | `452 req/s` (`68.2 ms`) | `5,620 req/s` (`1.7 ms`) | **`5,976 req/s` (`1.2 ms`, `13.2×`)** | **`5,736 req/s` (`1.6 ms`, `12.7×`)** | **`5,806 req/s` (`1.6 ms`, `12.8×`)** |
+| **Unseen Real Clean (815k tok)** | `19,744 ms` (`41.3k`) | `9,719 ms` (`83.9k`) | **`3,848 ms` (`211.9k`, `5.13×`)** | **`3,193 ms` (`255.3k`, `6.18×`)** | **`2,983 ms` (`273.4k`, `6.62×`)** |
+
+- **Double-buffered ANE `IOSurface` pipelining:** reduced exposed CPU `prep` time on 815k tokens from **`110.8 ms → 2.9–5.2 ms`** (`~25×–38×`).
+- **`--slice-pad` study on 3,651 real clean docs (815k tok):** `±256` (default) achieves `99.92%` doc-exact (`2` boundary FPs), `±192` `99.86%` (`3` FPs), `±128` `99.56%` (`16` FPs, `+27%` faster). Default kept at `256` for accuracy.
+- **`CASE` (`--case-beta`) vs `--skip-beta` on `batch_2k.txt` (`--no-screen --metal`):** at `β=0.30`, `--case-beta` improves F1 by `+1.07 pp` over `--skip-beta` (`95.90%` vs `94.83%`, `84.7%` vs `81.9%` doc-exact); both remain opt-in (`default 0.0`).
 
 ### Unseen 8,183-Doc (`test.bin`, 21,733 Spans) Cascade Accuracy Progression
 
@@ -29,13 +44,15 @@ SME2+int8 CPU implementation prior to Metal, caching, and ANE work.
 | `v1` (2L C=192, 15M tok) | n/a (9-ch) | `~36.2%` (`63.8%`) | `99.959%` span R (`0%`) | `~29.9%` (`70.1%`) | `99.894%` span R (`0%`) |
 | `v2` (3L ALiBi C=256, 45M tok) | n/a (9-ch) | `41.30%` (`58.7%`) | `99.982%` span R (`0%`) | `29.06%` (`70.9%`) | `99.945%` span R (`0%`) |
 | `v3` (Engram-33, 69M params) | `88.91%` | `29.55%` (`71.8%`) | `99.959%` (`6.6%`) | `22.27%` (`78.5%`) | `99.906%` (`16.0%`) |
-| **`v3.5` (ArtDistill + FoK-34)** | **`89.62%`** | **`29.94%` (`72.5%`)** | **`99.961%` (`5.7%` via FoK)** | **`21.14%` (`79.8%`)** | **`99.906%` (`10.3%` via FoK)** |
+| `v3.5` (ArtDistill + FoK-34) | `89.62%` | `29.94%` (`72.5%`) | `99.961%` (`5.7%` via FoK) | `21.14%` (`79.8%`) | `99.906%` (`10.3%` via FoK) |
+| **`v4` (4L CCAA + 8-Head Byte-Engram)** | **`89.68%`** | **`29.77%` (`74.6%`)** | **`99.965%` (`9.8%` via FoK)** | **`22.35%` (`79.7%`)** | **`99.915%` (`14.8%` via FoK)** |
 
-`v3.5` standalone per-category exact-span F1 on unseen `test.bin`:
-`private_email 95.97%`, `private_phone 93.28%`, `private_date 93.22%`,
-`private_url 92.41%`, `account_number 91.84%`, `private_address 87.79%`,
-`private_person 87.18%` (`+5.43 pp` precision vs `v3`), `secret 74.55%`
-(`+2.88 pp` precision vs `v3`).
+`v4` `turbo` mode on unseen `test.bin`: **`99.797%` F1** (`R = 99.729%`), `81.7%` `Clean_ANE`, **`22.2%` `PII_direct`** (`48.9%` of all 55%-PII docs handled 100% on ANE).
+
+`v4` standalone per-category exact-span F1 on unseen `test.bin`:
+`private_email 96.39%`, `private_phone 93.16%`, `private_date 92.94%`,
+`private_url 92.85%`, `account_number 91.91%`, `private_address 87.76%`,
+`private_person 87.38%` (`88.44%` precision), `secret 74.22%`.
 
 ### Metal + Heterogeneous SME2 (Without ANE Screening)
 
