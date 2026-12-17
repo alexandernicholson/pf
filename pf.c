@@ -25,11 +25,15 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netdb.h>
 #include <sys/uio.h>
 #include <signal.h>
 #include <poll.h>
 #include <errno.h>
 #include <regex.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -4009,7 +4013,10 @@ static Job *bq_head, *bq_tail;
 static size_t bq_tok;
 static int bq_presub;
 static int g_nctx_srv, g_argmax_srv, g_linger_us = 8000, g_linger_fixed, g_gap_us = 1000;
-static int g_ane_linger_us = 600, g_ane_gap_us = 150;
+static int g_ane_linger_us = 600;
+#if defined(PF_ANE)
+static int g_ane_gap_us = 150;
+#endif
 static long g_dispatch_tok;
 static __thread int t_presub;
 static struct {
@@ -4450,7 +4457,128 @@ static int hdr_extract(const char *h, size_t n, const char *name, char *dst, siz
     return 0;
 }
 
-#if defined(PF_PROXY)
+#if !defined(PF_PROXY)
+/* Portable pure-C POSIX HTTP/1.1 streaming reverse-proxy transport (Linux / non-macOS).
+ * Supports http://host[:port]/path (ideal for local/sidecar vLLM, Ollama, LiteLLM, nginx TLS). */
+typedef struct { const char *name; const char *val; } ProxyHeader;
+typedef int (*ProxyHdrCb)(int status_code, const char *content_type, void *ctx);
+typedef int (*ProxyDataCb)(const uint8_t *data, size_t len, void *ctx);
+
+static int pf_proxy_post(const char *url,
+                         const ProxyHeader *headers, size_t nheaders,
+                         const uint8_t *body, size_t body_len,
+                         ProxyHdrCb on_hdr, ProxyDataCb on_data, void *ctx) {
+    if (strncmp(url, "http://", 7) != 0) return -1; /* HTTPS requires macOS NSURLSession or TLS sidecar */
+    const char *p = url + 7;
+    const char *slash = strchr(p, '/');
+    const char *path = slash ? slash : "/";
+    size_t hlen = slash ? (size_t)(slash - p) : strlen(p);
+    char host[256] = {0}, port[16] = "80";
+    const char *colon = memchr(p, ':', hlen);
+    if (colon) {
+        size_t hl = (size_t)(colon - p);
+        if (hl >= sizeof host) hl = sizeof host - 1;
+        memcpy(host, p, hl);
+        size_t pl = hlen - hl - 1;
+        if (pl >= sizeof port) pl = sizeof port - 1;
+        memcpy(port, colon + 1, pl); port[pl] = 0;
+    } else {
+        if (hlen >= sizeof host) hlen = sizeof host - 1;
+        memcpy(host, p, hlen);
+    }
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+    int s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s < 0 || connect(s, res->ai_addr, res->ai_addrlen) != 0) {
+        if (s >= 0) close(s);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+
+    SB req = {0};
+    char line[512];
+    int ln = snprintf(line, sizeof line,
+                      "POST %s HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\n"
+                      "Content-Length: %zu\r\nConnection: close\r\n",
+                      path, host, port, body_len);
+    sb_put(&req, line, (size_t)ln);
+    for (size_t i = 0; i < nheaders; i++) {
+        if (!headers[i].name || !headers[i].val) continue;
+        sb_str(&req, headers[i].name); sb_str(&req, ": ");
+        sb_str(&req, headers[i].val); sb_str(&req, "\r\n");
+    }
+    sb_str(&req, "\r\n");
+    size_t sent = 0;
+    while (sent < req.n) {
+        ssize_t w = write(s, req.p + sent, req.n - sent);
+        if (w <= 0) { free(req.p); close(s); return -1; }
+        sent += (size_t)w;
+    }
+    free(req.p);
+    sent = 0;
+    while (sent < body_len) {
+        ssize_t w = write(s, body + sent, body_len - sent);
+        if (w <= 0) { close(s); return -1; }
+        sent += (size_t)w;
+    }
+
+    SB rb = {0};
+    size_t hdr_end = 0;
+    int is_chunked = 0, aborted = 0;
+    char buf[16384];
+    for (;;) {
+        ssize_t r = read(s, buf, sizeof buf);
+        if (r <= 0) break;
+        if (!hdr_end) {
+            sb_put(&rb, buf, (size_t)r);
+            for (size_t i = 3; i < rb.n; i++) {
+                if (!memcmp(rb.p + i - 3, "\r\n\r\n", 4)) { hdr_end = i + 1; break; }
+            }
+            if (!hdr_end) continue;
+            int status = 200;
+            const char *sp = memchr(rb.p, ' ', hdr_end);
+            if (sp) status = atoi(sp + 1);
+            char ctype[128] = "application/json";
+            hdr_extract(rb.p, hdr_end, "content-type:", ctype, sizeof ctype);
+            is_chunked = hdr_has(rb.p, hdr_end, "transfer-encoding:", "chunked");
+            if (on_hdr && on_hdr(status, ctype, ctx) != 0) { aborted = 1; break; }
+            size_t rem = rb.n - hdr_end;
+            if (rem > 0) memmove(rb.p, rb.p + hdr_end, rem);
+            rb.n = rem;
+        } else {
+            sb_put(&rb, buf, (size_t)r);
+        }
+        if (!is_chunked) {
+            if (rb.n > 0) {
+                if (on_data && on_data((const uint8_t *)rb.p, rb.n, ctx) != 0) { aborted = 1; break; }
+                rb.n = 0;
+            }
+        } else {
+            for (;;) {
+                char *crlf = memmem(rb.p, rb.n, "\r\n", 2);
+                if (!crlf) break;
+                size_t csz = strtoull(rb.p, NULL, 16);
+                size_t hsz = (size_t)(crlf - rb.p) + 2;
+                if (csz == 0) { aborted = 2; break; }
+                if (rb.n < hsz + csz + 2) break;
+                if (on_data && on_data((const uint8_t *)(rb.p + hsz), csz, ctx) != 0) { aborted = 1; break; }
+                size_t cons = hsz + csz + 2;
+                memmove(rb.p, rb.p + cons, rb.n - cons);
+                rb.n -= cons;
+            }
+            if (aborted) break;
+        }
+    }
+    free(rb.p);
+    close(s);
+    return (hdr_end == 0) ? -1 : 0;
+}
+#endif
+
 static int write_all_fd(int fd, const char *p, size_t n) {
     while (n > 0) {
         ssize_t w = write(fd, p, n);
@@ -4651,7 +4779,6 @@ static void proxy_forward_and_rehydrate(int fd, const char *route, const char *r
     }
     free(pc.body.p); free(pc.lbuf.p);
 }
-#endif
 
 static int http_handle(int fd, int use_argmax, SB *carry) {
     SB req = *carry;
@@ -4813,6 +4940,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
         int allow_cache_write = g_seg_cache && (dopt.tier == 0);
         int want_cat = (ad->mode == 1 || ad->mode == 2);
         int use_ane = g_ane && (dopt.tier != 2);
+        (void)want_cat; (void)use_ane;
 
         Doc *docs = calloc(w.nf ? w.nf : 1, sizeof *docs);
         uint8_t  s_ch[32] = {0}, s_ao[32] = {0}, s_tier[32] = {0};
@@ -5009,11 +5137,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             sb_put(&out2, w.s + pos, w.n - pos);
             if (want_vault && session_id[0]) session_vault_save(session_id, &vault);
             if (is_proxy) {
-#if defined(PF_PROXY)
                 proxy_forward_and_rehydrate(fd, path, req.p, hdr_end, out2.p, out2.n, &vault);
-#else
-                http_send(fd, "501 Not Implemented", "{\"error\":\"proxy requires macOS NSURLSession\"}", 45);
-#endif
             } else {
                 if (want_vault) {
                     /* Inject ,"vault":{...} right before the closing '}' of the JSON object */
@@ -5175,18 +5299,63 @@ out:
     return t_keep;
 }
 
-static void *conn_main(void *arg) {
-    int fd = (int)(intptr_t)arg;
-    struct timeval tv = {30, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    t_presub = 1;
-    SB carry = {0};
-    while (http_handle(fd, g_argmax_srv, &carry)) presub_release();
-    presub_release();
-    free(carry.p);
-    close(fd);
+/* --------------------------------------- Bounded Worker Pool + kqueue Reactor */
+static int g_http_workers = 64;
+typedef struct ConnNode {
+    int fd;
+    SB carry;
+    struct ConnNode *next;
+} ConnNode;
+static pthread_mutex_t wq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  wq_cv = PTHREAD_COND_INITIALIZER;
+static ConnNode *wq_head, *wq_tail;
+#if defined(__APPLE__)
+static int g_kq = -1;
+#endif
+
+static void wq_push(ConnNode *c) {
+    c->next = NULL;
+    pthread_mutex_lock(&wq_mu);
+    if (wq_tail) wq_tail->next = c; else wq_head = c;
+    wq_tail = c;
+    pthread_cond_signal(&wq_cv);
+    pthread_mutex_unlock(&wq_mu);
+}
+
+static void *http_worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&wq_mu);
+        while (!wq_head) pthread_cond_wait(&wq_cv, &wq_mu);
+        ConnNode *c = wq_head;
+        wq_head = c->next;
+        if (!wq_head) wq_tail = NULL;
+        pthread_mutex_unlock(&wq_mu);
+
+        int keep = 0;
+#if defined(__APPLE__)
+        /* Handle current request + any already-pipelined requests in carry, then return fd to kqueue! */
+        for (;;) {
+            presub_count();
+            keep = http_handle(c->fd, g_argmax_srv, &c->carry);
+            presub_release();
+            if (!keep || c->carry.n == 0) break;
+        }
+        if (keep && g_kq >= 0) {
+            struct kevent ev;
+            EV_SET(&ev, c->fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, c);
+            if (kevent(g_kq, &ev, 1, NULL, 0, NULL) == 0) continue;
+        }
+#else
+        presub_count();
+        while (http_handle(c->fd, g_argmax_srv, &c->carry)) presub_release();
+        presub_release();
+        (void)keep;
+#endif
+        free(c->carry.p);
+        close(c->fd);
+        free(c);
+    }
     return NULL;
 }
 
@@ -5197,19 +5366,77 @@ static void http_serve(int port, int n_ctx, int use_argmax) {
 #if defined(PF_ANE)
     if (g_ane) spawn(ane_batcher_main, NULL, 1);
 #endif
+    int nworkers = g_http_workers > 0 ? g_http_workers : 64;
+    for (int i = 0; i < nworkers; i++) spawn(http_worker_main, NULL, 1);
+
     int s = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr = { htonl(INADDR_LOOPBACK) } };
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4096)) die("bind/listen failed");
-    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (POST /redact, /redact/openai, /redact/anthropic, /rehydrate, /v1/moderations, /v1/decisions, /v1/chat/completions, /v1/messages)\n", port);
+    fprintf(stderr, "pf: serving on http://127.0.0.1:%d  (%d workers%s; POST /redact, /redact/openai, /redact/anthropic, /rehydrate, /v1/moderations, /v1/decisions, /v1/chat/completions, /v1/messages; GET /metrics, /stats)\n",
+            port, nworkers,
+#if defined(__APPLE__)
+            ", kqueue"
+#else
+            ""
+#endif
+    );
+#if defined(__APPLE__)
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    g_kq = kqueue();
+    if (g_kq < 0) die("kqueue failed");
+    struct kevent kev;
+    EV_SET(&kev, s, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
+    if (kevent(g_kq, &kev, 1, NULL, 0, NULL) < 0) die("kevent register failed");
+    struct kevent evs[256];
     for (;;) {
-        int c = accept(s, NULL, NULL);
-        if (c < 0) continue;
-        pthread_mutex_lock(&bq_mu); bq_presub++; pthread_mutex_unlock(&bq_mu);
-        spawn(conn_main, (void *)(intptr_t)c, 1);
+        int nev = kevent(g_kq, NULL, 0, evs, 256, NULL);
+        if (nev < 0) { if (errno == EINTR) continue; break; }
+        for (int i = 0; i < nev; i++) {
+            if ((int)evs[i].ident == s) {
+                for (;;) {
+                    int fd = accept(s, NULL, NULL);
+                    if (fd < 0) break;
+                    /* macOS/BSD accept() inherits O_NONBLOCK from listen socket; clear for worker read/write */
+                    int cfl = fcntl(fd, F_GETFL, 0);
+                    if (cfl >= 0 && (cfl & O_NONBLOCK)) fcntl(fd, F_SETFL, cfl & ~O_NONBLOCK);
+                    struct timeval tv = {30, 0};
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    ConnNode *cn = calloc(1, sizeof *cn);
+                    cn->fd = fd;
+                    struct kevent cev;
+                    EV_SET(&cev, fd, EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0, cn);
+                    if (kevent(g_kq, &cev, 1, NULL, 0, NULL) < 0) { close(fd); free(cn); }
+                }
+            } else {
+                ConnNode *cn = (ConnNode *)evs[i].udata;
+                if (!cn) continue;
+                if ((evs[i].flags & EV_EOF) && evs[i].data == 0) {
+                    free(cn->carry.p);
+                    close(cn->fd);
+                    free(cn);
+                } else {
+                    wq_push(cn);
+                }
+            }
+        }
     }
+#else
+    for (;;) {
+        int fd = accept(s, NULL, NULL);
+        if (fd < 0) continue;
+        struct timeval tv = {30, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        ConnNode *cn = calloc(1, sizeof *cn);
+        cn->fd = fd;
+        wq_push(cn);
+    }
+#endif
 }
 
 /* Parallel batch tokenize + parallel batch decode/format helpers */
@@ -5411,6 +5638,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "--dump-teacher") && a + 1 < argc) dump_teacher = argv[++a];
         else if (!strcmp(argv[a], "--lines") || !strcmp(argv[a], "-l")) lines = 1;
         else if (!strcmp(argv[a], "--serve") && a + 1 < argc) serve_port = atoi(argv[++a]);
+        else if (!strcmp(argv[a], "--workers") && a + 1 < argc) { g_http_workers = atoi(argv[++a]); if (g_http_workers < 1) g_http_workers = 1; }
         else if (!strcmp(argv[a], "--linger") && a + 1 < argc) g_linger_us = atoi(argv[++a]) * 1000;
         else if (!strcmp(argv[a], "--linger-fixed")) g_linger_fixed = 1;
         else if (!strcmp(argv[a], "--no-keepalive")) g_keepalive = 0;
