@@ -4,39 +4,42 @@
 
 Machine: MacBook Pro M4 Max (12P+4E CPU cores, 2× SME2, 40-core Apple9 GPU,
 16-core ANE, 128 GB unified memory, High Power Mode). `pf_orig` is the CPU-only
-SME2+int8 baseline without Metal GPU, ANE cascade, or `SegCache`.
+SME2+int8 baseline without Metal GPU, ANE cascade, `kqueue` reactor, or
+`SegCache`.
 
 ### HTTP Server & CLI End-to-End Throughput
 
 HTTP rows measure **100% unique uncached requests (`--no-seg-cache`, ~71
-tok/req)** unless noted.
+tok/req)** unless noted. CLI rows report warmed multi-run medians.
 
-| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.97%` F1)** | `./pf --screen-mode fast` (`99.92%` F1) | `./pf --screen-mode turbo` (`99.80%` F1) |
+| Workload | `pf_orig` (SME2+int8) | `./pf --no-screen` (Metal+SME2) | **`./pf` default (`strict`, `99.96%` F1)** | `./pf --screen-mode fast` (`99.89%` F1) | `./pf --screen-mode turbo` (`99.82%` F1) |
 |---|---:|---:|---:|---:|---:|
-| **HTTP `C=1` clean** | `17.56 ms` | `7.58 ms` | **`0.66 ms` (`26.6×`)** | **`0.64 ms` (`27.4×`)** | **`0.64 ms` (`27.4×`)** |
-| **HTTP `C=32` clean (uncached)** | `34.2k tok/s` (`483 req/s`, `65.5 ms`) | `65.7k tok/s` (`927 req/s`, `34.3 ms`) | **`162.3k tok/s` (`2,290 req/s`, `3.3 ms`)** | **`181.5k tok/s` (`2,562 req/s`, `3.6 ms`)** | **`209.0k tok/s` (`2,949 req/s`, `3.2 ms`)** |
-| **HTTP `C=32` 10%-PII (uncached)** | `32.2k tok/s` (`452 req/s`, `68.2 ms`) | `66.8k tok/s` (`936 req/s`, `33.6 ms`) | **`129.7k tok/s` (`1,819 req/s`, `3.7 ms`)** | **`146.0k tok/s` (`2,047 req/s`, `3.5 ms`)** | **`162.0k tok/s` (`2,272 req/s`, `3.6 ms`)** |
-| **HTTP `C=32` 5-turn chat (`SegCache`)** | `41.2k tok/s` (`271 req/s`, `118.5 ms`) | `141.3k tok/s` (`928 req/s`, `34.1 ms`) | **`284.4k tok/s` (`1,867 req/s`, `4.0 ms`)** | **`318.7k tok/s` (`2,092 req/s`, `3.6 ms`)** | **`362.5k tok/s` (`2,380 req/s`, `3.3 ms`)** |
-| **CLI 0% PII (2k docs, 141k tok)** | `38.5k tok/s` (`3.67 s`) | `77.2k tok/s` (`1.83 s`) | **`144.2k tok/s` (`0.98 s`, `3.7×`)** | **`158.2k tok/s` (`0.89 s`, `4.1×`)** | **`164.1k tok/s` (`0.86 s`, `4.3×`)** |
-| **CLI 10% PII (2k docs, 144k tok)** | `35.7k tok/s` (`4.04 s`) | `78.1k tok/s` (`1.85 s`) | **`129.8k tok/s` (`1.11 s`, `3.6×`)** | **`143.1k tok/s` (`1.01 s`, `4.0×`)** | **`146.3k tok/s` (`0.98 s`, `4.1×`)** |
-| **CLI Unseen 55% PII (8.2k docs, 1.39M tok)** | `41.3k tok/s` (`33.52 s`) | `101.8k tok/s` (`13.61 s`) | **`146.9k tok/s` (`9.44 s`, `3.6×`)** | **`157.7k tok/s` (`8.79 s`, `3.8×`)** | **`167.5k tok/s` (`8.28 s`, `4.1×`)** |
-| **CLI Unseen Clean (3.7k docs, 815k tok)** | `41.3k tok/s` (`19.74 s`) | `83.9k tok/s` (`9.72 s`) | **`211.9k tok/s` (`3.85 s`, `5.1×`)** | **`255.3k tok/s` (`3.19 s`, `6.2×`)** | **`273.4k tok/s` (`2.98 s`, `6.6×`)** |
+| **HTTP `C=1` clean** | `19.88 ms` | `8.16 ms` | **`0.50 ms` (`39.8×`)** | **`0.50 ms` (`39.8×`)** | **`0.51 ms` (`39.0×`)** |
+| **HTTP `C=32` clean (uncached)** | `33.7k tok/s` (`477 req/s`, `66.9 ms`) | `64.2k tok/s` (`906 req/s`, `35.0 ms`) | **`197.7k tok/s` (`2,792 req/s`, `3.1 ms`)** | **`215.6k tok/s` (`3,044 req/s`, `4.6 ms`)** | **`277.1k tok/s` (`3,912 req/s`, `3.5 ms`)** |
+| **HTTP `C=32` 10%-PII (uncached)** | `34.1k tok/s` (`472 req/s`, `67.8 ms`) | `65.4k tok/s` (`906 req/s`, `35.2 ms`) | **`159.0k tok/s` (`2,201 req/s`, `3.8 ms`)** | **`184.6k tok/s` (`2,555 req/s`, `3.7 ms`)** | **`200.4k tok/s` (`2,774 req/s`, `3.1 ms`)** |
+| **HTTP `C=32` 5-turn chat (`SegCache`)** | `42.2k tok/s` (`235 req/s`, `135.9 ms`) | `198.4k tok/s` (`1,107 req/s`, `27.9 ms`) | **`504.0k tok/s` (`2,812 req/s`, `1.5 ms`)** | **`589.5k tok/s` (`3,289 req/s`, `1.0 ms`)** | **`662.5k tok/s` (`3,696 req/s`, `2.4 ms`)** |
+| **CLI 0% PII (2k docs, 141k tok)** | `38.6k tok/s` (`3.67 s`) | `71.1k tok/s` (`1.99 s`) | **`156.0k tok/s` (`0.91 s`, `4.0×`)** | **`170.0k tok/s` (`0.83 s`, `4.4×`)** | **`177.2k tok/s` (`0.80 s`, `4.6×`)** |
+| **CLI 10% PII (2k docs, 144k tok)** | `38.7k tok/s` (`3.74 s`) | `70.5k tok/s` (`2.05 s`) | **`139.1k tok/s` (`1.04 s`, `3.6×`)** | **`147.1k tok/s` (`0.98 s`, `3.8×`)** | **`165.4k tok/s` (`0.87 s`, `4.3×`)** |
+| **CLI Unseen 55% PII (8.2k docs, 1.39M tok)** | `43.2k tok/s` (`32.08 s`) | `73.1k tok/s` (`18.95 s`) | **`121.8k tok/s` (`11.38 s`, `2.8×`)** | **`136.8k tok/s` (`10.13 s`, `3.2×`)** | **`143.3k tok/s` (`9.67 s`, `3.3×`)** |
+| **CLI Unseen Clean (3.7k docs, 815k tok)** | `39.9k tok/s` (`20.45 s`) | `68.0k tok/s` (`11.99 s`) | **`186.1k tok/s` (`4.38 s`, `4.7×`)** | **`233.4k tok/s` (`3.49 s`, `5.9×`)** | **`254.0k tok/s` (`3.21 s`, `6.4×`)** |
 
-- **Decision-only fast path (`POST /v1/decisions`, `tier="decision_only"`, 100% ANE / 0 GPU):** **`~260–288k tok/s` (`~3,600–4,012 req/s` uncached, `p50 6.5–9.4 ms`)** at `C=32` on 10%-PII traffic (identical across screening modes since all requests stay on ANE).
-
-- **Direct ANE single-doc PII:** `"Call Maya Chen at +1 (415) 555-0124 or maya@example.com"` resolves 100% on ANE in **`0.5 ms`** (`0.80 ms` HTTP `C=1`, `17 ms` warm CLI wall time, `0` GPU/CPU MoE forwards).
-- **Direct `_ANEClient` raw throughput:** `B=1` `0.39 ms` (`655k tok/s`), `B=16` `6.11 ms` (`670k tok/s`). Double-buffered `IOSurface` pipelining reduces exposed CPU `prep` on 815k tokens from `110.8 ms` to `3–5 ms`.
+- **High-concurrency `kqueue` reactor (`C=256`, 64 workers, `0` errors):**
+  - Uncached clean (`--no-seg-cache`): **`258.1k tok/s` (`3,645 req/s`, `p50 56.8 ms`)**
+  - 5-turn OpenAI chat (`SegCache`, 179.2 tok/req): **`2.71M tok/s` (`15,140 req/s`, `p50 3.4 ms`)**
+- **Decision-only fast path (`POST /v1/decisions`, `tier="decision_only"`, 100% ANE / 0 GPU):** **`329.2k tok/s` (`4,556 req/s` uncached, `p50 6.0 ms`)** at `C=32` on 10%-PII traffic (mode-invariant since all requests stay on ANE).
+- **Direct ANE single-doc PII:** `"Call Maya Chen at +1 (415) 555-0124 or maya@example.com"` resolves 100% on ANE in **`0.5 ms`** (`0` GPU/CPU MoE forwards).
+- **Direct `_ANEClient` raw throughput:** `B=1` `0.41 ms` (`625k tok/s`), `B=16` `6.59 ms` (`621k tok/s`). Double-buffered `IOSurface` pipelining keeps exposed CPU `prep` around `~10 ms` across 1.39M tokens (`~110 ms` unpipelined). Weight-only INT8 (`W8A16`) matches FP16 speed (`350.1 ms` vs `348.3 ms` on 1,000 docs) because the `4.6 MiB` FP16 graph already fits in on-chip ANE SRAM, so `pf` ships clean FP16.
 - **Long-doc window-level selective routing** (13,623-tok haystack with 1 buried email): **79.3% of tokens skipped inside a single flagged doc** (`Metal GPU 151.6 ms → 43.8 ms`, `3.46×`), 100% character-identical to `--no-screen`.
 
 ### Unseen Cascade Accuracy (`test.bin`: 8,183 Docs, 21,733 Spans)
 
 Evaluated strictly out-of-sample against the frozen 1.5B `openai/privacy-filter` teacher:
 
-| Mode | Cascade F1 (vs 1.5B) | Span Recall | Clean Docs on ANE | Direct ANE PII | Total Docs 100% on ANE *(at 55% PII)* |
+| Mode | Cascade F1 (vs 1.5B) | Span Recall | Clean Docs on ANE | Direct ANE PII (`FoK`) | Total Docs 100% on ANE *(at 55% PII)* |
 |---|---:|---:|---:|---:|---:|
-| **`strict` (default)** | **`99.965%`** | `99.945%` | `74.6%` | `9.8%` | `38.8%` |
-| **`fast`** | **`99.915%`** | `99.867%` | `79.7%` | `14.8%` | `44.0%` |
-| **`turbo`** | **`99.797%`** | `99.729%` | `81.7%` | `22.2%` | `48.9%` |
+| **`strict` (default)** | **`99.956%`** | `99.936%` | `74.4%` | `11.5%` | `39.7%` |
+| **`fast`** | **`99.894%`** | `99.848%` | `80.1%` | `18.6%` | `46.2%` |
+| **`turbo`** | **`99.818%`** | `99.770%` | `82.2%` | `25.0%` | `50.8%` |
 
 Standalone ANE 33-class exact-span F1 (without the 1.5B teacher): **`89.68%`**
 overall (`private_email 96.39%`, `private_phone 93.16%`, `private_date 92.94%`,
@@ -74,7 +77,7 @@ email, one 2,904-token doc, and 150 short English docs (PII-Masking-300k, mean
 | One 2,904-token doc, E2E | `13.7 s` | `1.15 s` (`12×`) | `0.77 s` (`18×`; `148.5 ms` cached) |
 | Same doc, inference only | `11.9 s` (`244 tok/s`) | `0.56 s` (`5,150 tok/s`, `21×`) | `0.08 s` (`36,000 tok/s`, `148×`) |
 | 150 short docs, API loop vs `--lines` | `74.2 s` (`2.0 docs/s`) | `3.8 s` (`40 docs/s`, `20×`) | `1.1 s` (`135 docs/s`, `67×`) |
-| 600 short docs via HTTP (`C=32`) | n/a | `43 docs/s` | `310 docs/s` (`2,290–2,949 req/s` w/ Metal+ANE) |
+| 600 short docs via HTTP (`C=32`) | n/a | `43 docs/s` | `310 docs/s` (`2,792–3,912 req/s` w/ Metal+ANE) |
 
 `pf --exact` matches PyTorch 2.15.0 on the email, long doc, and 147/150 short
 docs (148/150 on PyTorch 2.12.1; every difference is a near-tie label or

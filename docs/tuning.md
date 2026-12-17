@@ -3,9 +3,13 @@
 ## Complete CLI & Environment Reference
 
 ```text
-# Server & Reverse Proxy (recommended default for production)
+# Server, Reverse Proxy, Rules & Observability (recommended default for production)
 ./pf --serve PORT          # HTTP/1.1 keep-alive server, Decision API & reverse proxy on 127.0.0.1:PORT
+./pf --workers N           # bounded HTTP worker pool size (default 64; paired with kqueue on macOS)
 ./pf --upstream URL        # upstream base URL for /v1/chat/completions & /v1/messages
+./pf --rules PATH          # deterministic JSON allowlist/denylist rules (literals & POSIX regexes)
+./pf --session-ttl SEC     # X-PF-Session-Id vault TTL in seconds (default 1800; 256-slot LRU)
+./pf --audit-log PATH      # append-only zero-PII JSONL audit log (never writes raw text or PII)
 ./pf --linger MS           # Metal adaptive batcher max linger (ms)
 ./pf --linger-gap US       # Metal idle-gap flush trigger (us)
 ./pf --ane-linger US       # ANE B=16 micro-batcher max linger (us, default 600; 0 at C=1)
@@ -56,22 +60,47 @@ PF_HETERO=0|1              # override heterogeneous GPU+CPU mode
 PF_THREADS=N               # override CPU worker thread count
 ```
 
+## Deterministic Rules Engine (`--rules rules.json`)
+
+Pass `--rules PATH` in either CLI or `--serve` mode to enforce deterministic
+business-specific allowlists and denylists alongside the neural model:
+
+```json
+{
+  "allowlist": ["Acme Corp", "/^internal-[0-9]+$/"],
+  "denylist": [
+    {"label": "EMPLOYEE_ID", "regex": "EMP-[0-9]{6}"},
+    {"label": "SECRET", "regex": "internal_tok_[A-Za-z0-9]{16}"}
+  ]
+}
+```
+
+- `allowlist` entries wrapped in `/.../` compile as POSIX Extended Regular
+  Expressions; plain strings match case-insensitively. Any model span
+  overlapping an allowlist match is suppressed.
+- `denylist` rules always run — including on ANE clean-skips and `SegCache`
+  hits — and emit `<LABEL>` (or indexed `<LABEL_1>` in vault/proxy mode).
+
 ## Portability & Build Variants
 
 One binary adapts at runtime to the host CPU/GPU/ANE:
 
 - **macOS (Apple Silicon M4+ / M3 / M2 / M1)**: `make` builds Metal + Direct
-  ANE + SME2 + NEON `BFDOT`. Runtime checks select Apple9 Metal, Direct ANE
-  (if `model/pf_screener_*` exists), and SME2 (`FEAT_SME2`).
+  ANE + SME2 + NEON `BFDOT` + `NSURLSession` HTTPS reverse proxy + `kqueue`
+  reactor. Runtime checks select Apple9 Metal, Direct ANE (if
+  `model/pf_screener_*` exists), and SME2 (`FEAT_SME2`).
 - **Universal BF16 Mac binary (M2–M4+)**:
   `make CFLAGS="-O3 -std=c11 -Wall -Wextra -mcpu=apple-m2"`
 - **CPU-only / Linux (x86-64 AVX2+FMA, AWS Graviton 3/4, or scalar C)**:
   ```sh
   cc -O3 -std=c11 -march=native -pthread -o pf pf.c -lm
   ```
-  Add `-DPF_NO_SME` to build without SME2. `BFDOT`, `AVX2`, and scalar C
-  produce byte-identical output. `--int8` accumulates in exact INT32 across
-  SME2 `SMOPA`, NEON `SDOT`, and scalar C.
+  Includes the bounded pthread HTTP worker pool, `SegCache`, session-sticky
+  vaults, `--rules`, `/metrics`, and a built-in pure-C POSIX HTTP/1.1 streaming
+  reverse proxy fallback for `--upstream http://...` (put behind Envoy/nginx or
+  a TLS sidecar for upstream HTTPS). Add `-DPF_NO_SME` to build without SME2.
+  `BFDOT`, `AVX2`, and scalar C produce byte-identical output. `--int8`
+  accumulates in exact INT32 across SME2 `SMOPA`, NEON `SDOT`, and scalar C.
 
 ## Approximate Modes
 
@@ -96,8 +125,11 @@ Build a custom mask for your traffic (width must be a multiple of 8):
 python3 trim.py my.mask 480 en.bin ja.bin logs.bin
 ```
 
-### Dynamic Expert Skipping (`--skip-beta`)
+### Dynamic Expert Skipping (`--case-beta`, `--skip-beta`)
 
-`--skip-beta B` drops router slots whose weight is below `B × top_slot` and
-renormalizes. Even `B=0.02` flips ~8% of dense-PII docs (mostly near-tie span
-edges); `B=0.6` is ~30% faster. Default off.
+- `--case-beta B` weights each routed expert by `gate * ||W_down||_rms` before
+  pruning low-contribution slots (consistently higher F1 than naive router-only
+  skipping at the same compute budget).
+- `--skip-beta B` drops router slots whose weight is below `B × top_slot` and
+  renormalizes. Even `B=0.02` flips ~8% of dense-PII docs (mostly near-tie span
+  edges); `B=0.6` is ~30% faster. Both default to off (`0.0`).

@@ -52,18 +52,20 @@ PYTHONPATH=train train/.venv/bin/python -u train/build_artdistill_v4.py
 The training pipeline distills the 4-layer `ALiBi-CCAA` + 8-head Token &
 Byte-Polynomial Engram backbone on `train_r1 + train_v2a + train_v2b +
 artdistill_*` (48M tokens total, using active easy-window pruning), trains the
-decoupled 34th Feeling-of-Knowing (FoK) head on strictly unseen `mine_pool.bin`,
-calibrates `ultra` / `strict` / `fast` / `turbo` thresholds on `calib.bin`,
-evaluates strictly out-of-sample on `test.bin`, and compiles FP16 `.mlmodelc`
-graphs for `B=1` and `B=16`:
+multi-scale FP16-safe Decoupled Feeling-of-Knowing (FoK) 34th channel on
+strictly unseen `mine_pool.bin`, calibrates `ultra` / `strict` / `fast` /
+`turbo` thresholds on `calib.bin`, evaluates strictly out-of-sample on
+`test.bin`, and compiles clean FP16 `.mlmodelc` graphs for `B=1` and `B=16`:
 
 ```sh
-# Base Engram backbone (~42 min on M4 Max MPS)
+# 1. Base Engram backbone (~42 min on M4 Max MPS)
 PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v3.py
-# Counterfactual fine-tune + Decoupled FoK warm-start (~10 min)
+# 2. Counterfactual fine-tune + initial FoK warm-start (~10 min)
 PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v35.py
-# Final 4L-CCAA + 8-head Byte-Polynomial Engram + FoK export (~22 min)
+# 3. 4L-CCAA + 8-head Byte-Polynomial Engram distillation (~22 min)
 PYTHONPATH=train train/.venv/bin/python -u train/train_screener_v4.py
+# 4. Multi-scale FP16-safe Decoupled FoK calibration & FP16 B=1/B=16 export (~3 min)
+PYTHONPATH=train train/.venv/bin/python -u train/upgrade_fok.py
 ```
 
 Move the exported runtime assets into `model/`:
