@@ -29,6 +29,7 @@
 #include <signal.h>
 #include <poll.h>
 #include <errno.h>
+#include <regex.h>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -114,6 +115,11 @@ static float g_skip_beta = 0.0f;   /* --skip-beta (>0) or --case-beta (<0): expe
 static int   g_slice_pad = 256;    /* --slice-pad: ±token padding around ANE-flagged windows */
 static int   g_seg_cache = 0;      /* --seg-cache / --no-seg-cache: exact inter-cascade cache */
 static const char *g_upstream = NULL; /* --upstream: reverse proxy base URL */
+static int   g_session_ttl_s = 1800;  /* --session-ttl: X-PF-Session-Id vault TTL in seconds */
+static FILE *g_audit_fp = NULL;       /* --audit-log: zero-PII JSONL audit log */
+static pthread_mutex_t g_audit_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_rules_matches = 0;
+static int   g_has_rules = 0;
 static int   g_ff = FF;            /* expert intermediate width; < FF after --trim */
 static double (*g_calib)[NE][FF];  /* --calib: per-neuron sum of gate * |swiglu out| */
 static int    g_q8;                /* int8 expert weights and activations (layers >= Q8_FIRST) */
@@ -2789,23 +2795,96 @@ static void print_placeholder(int cat) {
     putchar('>');
 }
 
+/* ------------------------------------------- Deterministic Rules Engine (--rules) */
+typedef struct { int cat; regex_t re; } RuleDeny;
+typedef struct { char *lit; size_t len; int is_re; regex_t re; } RuleAllow;
+static RuleDeny  *g_rdeny;
+static size_t     g_nrdeny;
+static RuleAllow *g_rallow;
+static size_t     g_nrallow;
+
+static int cat_from_name(const char *s, size_t n) {
+    for (int c = 0; c < NCAT; c++)
+        if (strlen(CAT[c]) == n && !strncasecmp(CAT[c], s, n)) return c;
+    return -1;
+}
+
+static size_t rules_apply(const char *text, size_t text_len, Span *sp, size_t ns, size_t cap) {
+    if (!g_has_rules || text_len == 0) return ns;
+    /* 1. Denylist regex matches -> append guaranteed spans */
+    if (g_nrdeny > 0) {
+        char sbuf[4096];
+        char *tmp = text_len < sizeof sbuf ? sbuf : malloc(text_len + 1);
+        memcpy(tmp, text, text_len);
+        tmp[text_len] = 0;
+        uint64_t added = 0;
+        for (size_t r = 0; r < g_nrdeny; r++) {
+            size_t off = 0;
+            regmatch_t m;
+            while (off < text_len && ns < cap && regexec(&g_rdeny[r].re, tmp + off, 1, &m, off ? REG_NOTBOL : 0) == 0) {
+                if (m.rm_so < 0 || m.rm_eo <= m.rm_so) { off++; continue; }
+                sp[ns++] = (Span){ .cat = g_rdeny[r].cat,
+                                   .bs = (uint32_t)(off + (size_t)m.rm_so),
+                                   .be = (uint32_t)(off + (size_t)m.rm_eo) };
+                added++;
+                off += (size_t)m.rm_eo;
+            }
+        }
+        if (tmp != sbuf) free(tmp);
+        if (added) __atomic_fetch_add(&g_rules_matches, added, __ATOMIC_RELAXED);
+        ns = select_spans(sp, ns);
+    }
+    /* 2. Allowlist filter -> suppress spans matching allowlist literal (case-insensitive) or regex */
+    if (g_nrallow > 0 && ns > 0) {
+        size_t w = 0;
+        for (size_t i = 0; i < ns; i++) {
+            size_t sl = sp[i].be - sp[i].bs;
+            const char *st = text + sp[i].bs;
+            int allowed = 0;
+            for (size_t a = 0; a < g_nrallow; a++) {
+                if (!g_rallow[a].is_re) {
+                    if (g_rallow[a].len == sl && !strncasecmp(st, g_rallow[a].lit, sl)) { allowed = 1; break; }
+                } else {
+                    char sb[512];
+                    char *t = sl < sizeof sb ? sb : malloc(sl + 1);
+                    memcpy(t, st, sl); t[sl] = 0;
+                    regmatch_t m;
+                    if (regexec(&g_rallow[a].re, t, 1, &m, 0) == 0 && m.rm_so == 0 && (size_t)m.rm_eo == sl)
+                        allowed = 1;
+                    if (t != sb) free(t);
+                    if (allowed) break;
+                }
+            }
+            if (!allowed) sp[w++] = sp[i];
+        }
+        ns = w;
+    }
+    return ns;
+}
+
 /* labels -> final render-ready spans for one document */
 static size_t doc_spans_from_labels(const char *text, size_t text_len, const TokBuf *tk,
                                     const uint8_t *lab, Span *sp) {
-    if (tk->n == 0 || !lab) return 0;
-    size_t ns = labels_to_spans(lab, tk, sp);
-    for (size_t i = 0; i < ns; i++) {
-        snap_utf8((const uint8_t *)text, text_len, &sp[i]);
-        trim_ws((const uint8_t *)text, &sp[i]);
+    size_t ns = 0;
+    if (tk->n > 0 && lab) {
+        ns = labels_to_spans(lab, tk, sp);
+        for (size_t i = 0; i < ns; i++) {
+            snap_utf8((const uint8_t *)text, text_len, &sp[i]);
+            trim_ws((const uint8_t *)text, &sp[i]);
+        }
+        size_t w = 0;
+        for (size_t i = 0; i < ns; i++) if (sp[i].be > sp[i].bs) sp[w++] = sp[i];
+        ns = select_spans(sp, w);
     }
-    size_t w = 0;
-    for (size_t i = 0; i < ns; i++) if (sp[i].be > sp[i].bs) sp[w++] = sp[i];
-    return select_spans(sp, w);
+    if (g_has_rules) ns = rules_apply(text, text_len, sp, ns, tk->n + 64);
+    return ns;
 }
 
 static size_t doc_spans(const char *text, size_t text_len, const TokBuf *tk,
                         const float *lp, int use_argmax, Span *sp) {
-    if (tk->n == 0 || !lp) return 0;
+    if (tk->n == 0 || !lp) {
+        return g_has_rules ? rules_apply(text, text_len, sp, 0, tk->n + 64) : 0;
+    }
     uint8_t s_lab[512];
     uint8_t *lab = tk->n <= 512 ? s_lab : malloc(tk->n);
     if (use_argmax) argmax_labels(lp, (int)tk->n, lab);
@@ -3000,7 +3079,7 @@ static void emit_doc(const char *text, size_t text_len, const TokBuf *tk,
         fwrite(text, 1, text_len, stdout); putchar('\n');
         return;
     }
-    Span *sp = malloc((tk->n + 1) * sizeof *sp);
+    Span *sp = malloc((tk->n + 65) * sizeof *sp);
     size_t ns = doc_spans(text, text_len, tk, lp, use_argmax, sp);
     if (json) {
         printf("{\"spans\":[");
@@ -3316,6 +3395,10 @@ static int jw_match(const JW *w) {
             const char *seg = q;
             while (*q && *q != '.') q++;
             int sl = (int)(q - seg);
+            if (sl == 2 && seg[0] == '*' && seg[1] == '*' && !*q) {
+                if (d < w->depth) return 1;
+                ok = 0; break;
+            }
             if (d >= w->depth || d >= 32) { ok = 0; break; }
             if (!(sl == 1 && seg[0] == '*') &&
                 (w->seglen[d] != sl || memcmp(w->seg[d], seg, (size_t)sl) != 0)) { ok = 0; break; }
@@ -3551,9 +3634,246 @@ static int vault_parse_json(const char *s, size_t n, Vault *v) {
     return 0;
 }
 
+/* Parse rules JSON file: {"allowlist":["lit", "/regex/"], "denylist":[{"label":"secret","regex":"..."}]} */
+static void rules_load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) die("cannot open --rules file");
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > (16 << 20)) die("invalid --rules file size");
+    char *s = malloc((size_t)sz + 1);
+    size_t n = fread(s, 1, (size_t)sz, f);
+    fclose(f);
+    s[n] = 0;
+
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+    if (i >= n || s[i] != '{') die("--rules must be a JSON object");
+    i++;
+    int depth = 1;
+    while (i < n && depth > 0) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+        if (i >= n) break;
+        if (s[i] == '}') { depth--; i++; continue; }
+        if (depth == 1 && s[i] == '"') {
+            size_t ks = ++i;
+            while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+            size_t ke = i; if (i < n) i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= n || s[i] != ':') continue;
+            i++;
+            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (ke - ks == 9 && !memcmp(s + ks, "allowlist", 9) && i < n && s[i] == '[') {
+                i++;
+                while (i < n && s[i] != ']') {
+                    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+                    if (i >= n || s[i] == ']') break;
+                    if (s[i] == '"') {
+                        size_t vs = ++i;
+                        while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                        size_t ve = i; if (i < n) i++;
+                        size_t dl = 0;
+                        char *dec = json_decode(s + vs, ve - vs, &dl);
+                        if (dl > 0) {
+                            g_rallow = realloc(g_rallow, (g_nrallow + 1) * sizeof *g_rallow);
+                            RuleAllow *ra = &g_rallow[g_nrallow];
+                            memset(ra, 0, sizeof *ra);
+                            if (dl >= 2 && dec[0] == '/' && dec[dl - 1] == '/') {
+                                dec[dl - 1] = 0;
+                                if (regcomp(&ra->re, dec + 1, REG_EXTENDED | REG_ICASE) == 0) {
+                                    ra->is_re = 1; g_nrallow++;
+                                }
+                                free(dec);
+                            } else {
+                                ra->lit = dec; ra->len = dl; g_nrallow++;
+                            }
+                        } else free(dec);
+                    } else i++;
+                }
+                if (i < n && s[i] == ']') i++;
+                continue;
+            }
+            if (ke - ks == 8 && !memcmp(s + ks, "denylist", 8) && i < n && s[i] == '[') {
+                i++;
+                while (i < n && s[i] != ']') {
+                    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+                    if (i >= n || s[i] == ']') break;
+                    if (s[i] == '{') {
+                        i++;
+                        int cat = 7; /* default: secret */
+                        char *pat = NULL;
+                        while (i < n && s[i] != '}') {
+                            while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ',')) i++;
+                            if (i >= n || s[i] == '}') break;
+                            if (s[i] == '"') {
+                                size_t fks = ++i;
+                                while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                                size_t fke = i; if (i < n) i++;
+                                while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                                if (i >= n || s[i] != ':') continue;
+                                i++;
+                                while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+                                if (i < n && s[i] == '"') {
+                                    size_t fvs = ++i;
+                                    while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; }
+                                    size_t fve = i; if (i < n) i++;
+                                    size_t dl = 0;
+                                    char *val = json_decode(s + fvs, fve - fvs, &dl);
+                                    if (fke - fks == 5 && !memcmp(s + fks, "label", 5)) {
+                                        int c = cat_from_name(val, dl);
+                                        if (c >= 0) cat = c;
+                                        free(val);
+                                    } else if (fke - fks == 5 && !memcmp(s + fks, "regex", 5)) {
+                                        free(pat); pat = val;
+                                    } else free(val);
+                                }
+                            } else i++;
+                        }
+                        if (i < n && s[i] == '}') i++;
+                        if (pat) {
+                            regex_t re;
+                            if (regcomp(&re, pat, REG_EXTENDED) == 0) {
+                                g_rdeny = realloc(g_rdeny, (g_nrdeny + 1) * sizeof *g_rdeny);
+                                g_rdeny[g_nrdeny++] = (RuleDeny){ cat, re };
+                            } else {
+                                fprintf(stderr, "pf: warning: invalid denylist regex '%s'\n", pat);
+                            }
+                            free(pat);
+                        }
+                    } else i++;
+                }
+                if (i < n && s[i] == ']') i++;
+                continue;
+            }
+        }
+        if (s[i] == '"') { i++; while (i < n && s[i] != '"') { if (s[i] == '\\' && i + 1 < n) i++; i++; } if (i < n) i++; }
+        else if (s[i] == '{' || s[i] == '[') { depth++; i++; }
+        else if (s[i] == '}' || s[i] == ']') { depth--; i++; }
+        else i++;
+    }
+    free(s);
+    g_has_rules = (g_nrdeny > 0 || g_nrallow > 0);
+}
+
+/* ------------------------------------------- Session-Sticky Vault LRU/TTL Store */
+#define SESSION_MAX 256
+typedef struct {
+    int used;
+    char sid[128];
+    double last_ms;
+    Vault v;
+} SessionSlot;
+static SessionSlot g_sess[SESSION_MAX];
+static pthread_mutex_t g_sess_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void vault_copy_into(const Vault *src, Vault *dst) {
+    for (int c = 0; c < NCAT; c++)
+        if (src->counts[c] > dst->counts[c]) dst->counts[c] = src->counts[c];
+    for (size_t i = 0; i < src->n; i++) {
+        int dup = 0;
+        for (size_t j = 0; j < dst->n; j++)
+            if (dst->e[j].tok_len == src->e[i].tok_len &&
+                memcmp(dst->e[j].tok, src->e[i].tok, src->e[i].tok_len) == 0) { dup = 1; break; }
+        if (dup) continue;
+        if (dst->n == dst->cap) {
+            dst->cap = dst->cap ? dst->cap * 2 : 16;
+            dst->e = realloc(dst->e, dst->cap * sizeof *dst->e);
+        }
+        VaultEntry *en = &dst->e[dst->n++];
+        en->cat = src->e[i].cat;
+        en->tok_len = src->e[i].tok_len;
+        en->tok = malloc(en->tok_len + 1); memcpy(en->tok, src->e[i].tok, en->tok_len + 1);
+        en->orig_len = src->e[i].orig_len;
+        en->orig = malloc(en->orig_len + 1); memcpy(en->orig, src->e[i].orig, en->orig_len + 1);
+    }
+}
+
+static int session_vault_load(const char *sid, Vault *dst) {
+    if (!sid || !*sid) return 0;
+    double now = now_ms(), ttl = (double)g_session_ttl_s * 1000.0;
+    int hit = 0;
+    pthread_mutex_lock(&g_sess_mu);
+    for (int i = 0; i < SESSION_MAX; i++) {
+        if (!g_sess[i].used) continue;
+        if (ttl > 0 && now - g_sess[i].last_ms > ttl) {
+            vault_free(&g_sess[i].v); g_sess[i].used = 0; continue;
+        }
+        if (!strcmp(g_sess[i].sid, sid)) {
+            g_sess[i].last_ms = now;
+            vault_copy_into(&g_sess[i].v, dst);
+            hit = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sess_mu);
+    return hit;
+}
+
+static void session_vault_save(const char *sid, const Vault *src) {
+    if (!sid || !*sid || src->n == 0) return;
+    double now = now_ms(), ttl = (double)g_session_ttl_s * 1000.0;
+    pthread_mutex_lock(&g_sess_mu);
+    int slot = -1, oldest = 0;
+    double oldest_t = 1e30;
+    for (int i = 0; i < SESSION_MAX; i++) {
+        if (g_sess[i].used && ttl > 0 && now - g_sess[i].last_ms > ttl) {
+            vault_free(&g_sess[i].v); g_sess[i].used = 0;
+        }
+        if (g_sess[i].used && !strcmp(g_sess[i].sid, sid)) { slot = i; break; }
+        if (!g_sess[i].used && slot < 0) slot = i;
+        if (g_sess[i].used && g_sess[i].last_ms < oldest_t) { oldest_t = g_sess[i].last_ms; oldest = i; }
+    }
+    if (slot < 0) { slot = oldest; vault_free(&g_sess[slot].v); g_sess[slot].used = 0; }
+    if (!g_sess[slot].used) {
+        g_sess[slot].used = 1;
+        snprintf(g_sess[slot].sid, sizeof g_sess[slot].sid, "%s", sid);
+        memset(&g_sess[slot].v, 0, sizeof g_sess[slot].v);
+    }
+    g_sess[slot].last_ms = now;
+    vault_copy_into(src, &g_sess[slot].v);
+    pthread_mutex_unlock(&g_sess_mu);
+}
+
+static size_t session_vault_active(void) {
+    double now = now_ms(), ttl = (double)g_session_ttl_s * 1000.0;
+    size_t cnt = 0;
+    pthread_mutex_lock(&g_sess_mu);
+    for (int i = 0; i < SESSION_MAX; i++) {
+        if (!g_sess[i].used) continue;
+        if (ttl > 0 && now - g_sess[i].last_ms > ttl) {
+            vault_free(&g_sess[i].v); g_sess[i].used = 0; continue;
+        }
+        cnt++;
+    }
+    pthread_mutex_unlock(&g_sess_mu);
+    return cnt;
+}
+
+static void audit_log_write(const char *route, size_t ndoc, size_t ntok, size_t nspans,
+                            uint32_t cat_mask, int sess_hit, double lat_ms) {
+    if (!g_audit_fp) return;
+    char buf[512];
+    int n = snprintf(buf, sizeof buf,
+                     "{\"ts_ms\":%.3f,\"route\":\"%s\",\"docs\":%zu,\"tokens\":%zu,\"spans\":%zu,"
+                     "\"session_hit\":%s,\"latency_ms\":%.3f,\"categories\":[",
+                     now_ms(), route, ndoc, ntok, nspans, sess_hit ? "true" : "false", lat_ms);
+    int first = 1;
+    for (int c = 0; c < NCAT && n < (int)sizeof(buf) - 32; c++) {
+        if (!(cat_mask & (1u << c))) continue;
+        n += snprintf(buf + n, sizeof(buf) - (size_t)n, "%s\"%s\"", first ? "" : ",", CAT[c]);
+        first = 0;
+    }
+    n += snprintf(buf + n, sizeof(buf) - (size_t)n, "]}\n");
+    pthread_mutex_lock(&g_audit_mu);
+    fwrite(buf, 1, (size_t)n, g_audit_fp);
+    fflush(g_audit_fp);
+    pthread_mutex_unlock(&g_audit_mu);
+}
+
 static void emit_doc_vault(const char *text, size_t text_len, const TokBuf *tk,
                            const float *lp, int use_argmax) {
-    Span *sp = malloc((tk->n + 1) * sizeof *sp);
+    Span *sp = malloc((tk->n + 65) * sizeof *sp);
     size_t ns = doc_spans(text, text_len, tk, lp, use_argmax, sp);
     Vault v = {0};
     SB masked = {0}, out = {0};
@@ -3634,9 +3954,15 @@ static void jw_value(JW *w) {
 typedef struct { const char *route; const char *const *pats; int mode; } Adapter;
 /* mode: 0=redact splice, 1=/v1/moderations, 2=/v1/decisions, 3=OpenAI proxy, 4=Anthropic proxy */
 static const char *const PAT_PLAIN[]    = {"text", "texts.*", NULL};
-static const char *const PAT_OPENAI[]   = {"messages.*.content", "messages.*.content.*.text", NULL};
-static const char *const PAT_ANTHROPIC[] =
-    {"system", "system.*.text", "messages.*.content", "messages.*.content.*.text", NULL};
+static const char *const PAT_OPENAI[]   = {
+    "messages.*.content", "messages.*.content.*.text",
+    "messages.*.tool_calls.*.function.arguments", NULL
+};
+static const char *const PAT_ANTHROPIC[] = {
+    "system", "system.*.text", "messages.*.content", "messages.*.content.*.text",
+    "messages.*.content.*.content", "messages.*.content.*.content.*.text",
+    "messages.*.content.*.input.**", NULL
+};
 static const char *const PAT_DECISION[] = {"input", "input.*", "input.*.text", NULL};
 static const Adapter ADAPTERS[] = {
     {"/redact",              PAT_PLAIN,     0},
@@ -3688,7 +4014,7 @@ static long g_dispatch_tok;
 static __thread int t_presub;
 static struct {
     double fwd_ms, wait_ms, ane_ms;
-    size_t fwd, jobs, docs, tok;
+    size_t reqs, fwd, jobs, docs, tok;
     size_t ane_batches, ane_docs, cancelled, timed_out, decisions;
 } bq_st;
 static uint64_t g_dec_seq;
@@ -3926,11 +4252,11 @@ static int submit_and_wait(Doc *docs, size_t ndoc, int fd, double deadline_ms) {
 /* ------------------------------------------------------------- HTTP server */
 static int g_keepalive = 1;
 static __thread int t_keep;
-static void http_send(int fd, const char *status, const char *body, size_t blen) {
-    char hdr[256];
+static void http_send_ct(int fd, const char *status, const char *ctype, const char *body, size_t blen) {
+    char hdr[320];
     int hl = snprintf(hdr, sizeof hdr,
-        "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
-        "Content-Length: %zu\r\nConnection: %s\r\n\r\n", status, blen,
+        "HTTP/1.1 %s\r\nContent-Type: %s\r\n"
+        "Content-Length: %zu\r\nConnection: %s\r\n\r\n", status, ctype, blen,
         t_keep ? "keep-alive" : "close");
     struct iovec v[2] = { { hdr, (size_t)hl }, { (void *)body, blen } };
     int nv = 2; struct iovec *p = v;
@@ -3940,6 +4266,9 @@ static void http_send(int fd, const char *status, const char *body, size_t blen)
         while (nv && (size_t)w >= p->iov_len) { w -= (ssize_t)p->iov_len; p++; nv--; }
         if (nv) { p->iov_base = (char *)p->iov_base + w; p->iov_len -= (size_t)w; }
     }
+}
+static void http_send(int fd, const char *status, const char *body, size_t blen) {
+    http_send_ct(fd, status, "application/json", body, blen);
 }
 
 static int hdr_has(const char *h, size_t n, const char *name, const char *tok) {
@@ -4163,13 +4492,17 @@ static void proxy_process_sse_line(ProxyCtx *pc, const char *line, size_t len) {
     }
     /* Match "data: {...}" JSON SSE event */
     if (len > 7 && !memcmp(line, "data: {", 7)) {
-        /* Find delta text field: "content":"..." (OpenAI) or "text":"..." (Anthropic) */
+        /* Find delta text or tool-call argument field (OpenAI & Anthropic SSE) */
         const char *key = NULL;
         size_t klen = 0;
         const char *p1 = memmem(line + 6, len - 6, "\"content\":\"", 11);
         const char *p2 = memmem(line + 6, len - 6, "\"text\":\"", 8);
+        const char *p3 = memmem(line + 6, len - 6, "\"arguments\":\"", 13);
+        const char *p4 = memmem(line + 6, len - 6, "\"partial_json\":\"", 16);
         if (p1) { key = p1; klen = 11; }
         else if (p2) { key = p2; klen = 8; }
+        else if (p3) { key = p3; klen = 13; }
+        else if (p4) { key = p4; klen = 16; }
         if (key) {
             size_t vs = (size_t)(key - line) + klen;
             size_t ve = vs;
@@ -4360,24 +4693,62 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                              : hdr_has(req.p, hdr_end, "connection:", "keep-alive"));
     if (t_keep && req.n > hdr_end + body_len)
         sb_put(carry, req.p + hdr_end + body_len, req.n - hdr_end - body_len);
+    double t_req0 = now_ms();
     double timeout_ms = hdr_double(req.p, hdr_end, "x-request-timeout-ms:");
-    double deadline_ms = timeout_ms > 0.0 ? now_ms() + timeout_ms : 0.0;
-    if (!strcmp(method, "GET") && !strcmp(path, "/stats")) {
-        char b[768];
+    double deadline_ms = timeout_ms > 0.0 ? t_req0 + timeout_ms : 0.0;
+    char session_id[128] = {0};
+    hdr_extract(req.p, hdr_end, "x-pf-session-id:", session_id, sizeof session_id);
+    if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) {
+        char b[2048];
         pthread_mutex_lock(&bq_mu);
         uint64_t sch = 0, scm = 0;
         pthread_mutex_lock(&g_sc_mu); sch = g_sc_hits; scm = g_sc_misses; pthread_mutex_unlock(&g_sc_mu);
+        size_t vsess = session_vault_active();
+        uint64_t rm = __atomic_load_n(&g_rules_matches, __ATOMIC_RELAXED);
         int n = snprintf(b, sizeof b,
-                         "{\"t_ms\":%.3f,\"forwards\":%zu,\"jobs\":%zu,\"docs\":%zu,"
+            "# TYPE pf_requests_total counter\npf_requests_total %zu\n"
+            "# TYPE pf_tokens_total counter\npf_tokens_total %zu\n"
+            "# TYPE pf_gpu_forwards_total counter\npf_gpu_forwards_total %zu\n"
+            "# TYPE pf_gpu_forward_ms_total counter\npf_gpu_forward_ms_total %.3f\n"
+            "# TYPE pf_ane_batches_total counter\npf_ane_batches_total %zu\n"
+            "# TYPE pf_ane_docs_total counter\npf_ane_docs_total %zu\n"
+            "# TYPE pf_ane_ms_total counter\npf_ane_ms_total %.3f\n"
+            "# TYPE pf_seg_cache_hits_total counter\npf_seg_cache_hits_total %llu\n"
+            "# TYPE pf_seg_cache_misses_total counter\npf_seg_cache_misses_total %llu\n"
+            "# TYPE pf_cancelled_total counter\npf_cancelled_total %zu\n"
+            "# TYPE pf_timed_out_total counter\npf_timed_out_total %zu\n"
+            "# TYPE pf_decisions_total counter\npf_decisions_total %zu\n"
+            "# TYPE pf_rules_matches_total counter\npf_rules_matches_total %llu\n"
+            "# TYPE pf_vault_sessions_active gauge\npf_vault_sessions_active %zu\n",
+            bq_st.reqs, bq_st.tok, bq_st.fwd, bq_st.fwd_ms,
+            bq_st.ane_batches, bq_st.ane_docs, bq_st.ane_ms,
+            (unsigned long long)sch, (unsigned long long)scm,
+            bq_st.cancelled, bq_st.timed_out, bq_st.decisions,
+            (unsigned long long)rm, vsess);
+        pthread_mutex_unlock(&bq_mu);
+        http_send_ct(fd, "200 OK", "text/plain; version=0.0.4; charset=utf-8", b, (size_t)n);
+        free(req.p); return t_keep;
+    }
+    if (!strcmp(method, "GET") && !strcmp(path, "/stats")) {
+        char b[896];
+        pthread_mutex_lock(&bq_mu);
+        uint64_t sch = 0, scm = 0;
+        pthread_mutex_lock(&g_sc_mu); sch = g_sc_hits; scm = g_sc_misses; pthread_mutex_unlock(&g_sc_mu);
+        size_t vsess = session_vault_active();
+        uint64_t rm = __atomic_load_n(&g_rules_matches, __ATOMIC_RELAXED);
+        int n = snprintf(b, sizeof b,
+                         "{\"t_ms\":%.3f,\"requests\":%zu,\"forwards\":%zu,\"jobs\":%zu,\"docs\":%zu,"
                          "\"tokens\":%zu,\"run_docs_ms\":%.3f,\"linger_ms\":%.3f,\"queued_tok\":%zu,"
                          "\"ane_batches\":%zu,\"ane_docs\":%zu,\"ane_ms\":%.3f,"
                          "\"cancelled\":%zu,\"timed_out\":%zu,\"decisions\":%zu,"
-                         "\"seg_cache_hits\":%llu,\"seg_cache_misses\":%llu}",
-                         now_ms(), bq_st.fwd, bq_st.jobs, bq_st.docs, bq_st.tok, bq_st.fwd_ms,
+                         "\"seg_cache_hits\":%llu,\"seg_cache_misses\":%llu,"
+                         "\"rules_matches\":%llu,\"vault_sessions\":%zu}",
+                         now_ms(), bq_st.reqs, bq_st.fwd, bq_st.jobs, bq_st.docs, bq_st.tok, bq_st.fwd_ms,
                          bq_st.wait_ms, bq_tok,
                          bq_st.ane_batches, bq_st.ane_docs, bq_st.ane_ms,
                          bq_st.cancelled, bq_st.timed_out, bq_st.decisions,
-                         (unsigned long long)sch, (unsigned long long)scm);
+                         (unsigned long long)sch, (unsigned long long)scm,
+                         (unsigned long long)rm, vsess);
         pthread_mutex_unlock(&bq_mu);
         http_send(fd, "200 OK", b, (size_t)n);
         free(req.p); return t_keep;
@@ -4389,6 +4760,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
     if (!strcmp(method, "POST") && !strcmp(path, "/rehydrate")) {
         presub_release();
         Vault v = {0};
+        if (session_id[0]) session_vault_load(session_id, &v);
         vault_parse_json(req.p + hdr_end, body_len, &v);
         JW rw = { .s = req.p + hdr_end, .n = body_len, .pats = PAT_PLAIN,
                   .i = 0, .depth = 0, .f = NULL, .nf = 0, .fcap = 0, .err = 0 };
@@ -4541,6 +4913,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             }
         }
 
+        pthread_mutex_lock(&bq_mu); bq_st.reqs++; pthread_mutex_unlock(&bq_mu);
         if (aborted == 2) {
             http_send(fd, "408 Request Timeout", "{\"error\":\"request timed out\"}", 29);
         } else if (aborted == 1) {
@@ -4548,26 +4921,55 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
         } else if (ad->mode == 0 || is_proxy) {
             /* Standard /redact, /redact/openai, /redact/anthropic JSON splice OR Reverse Proxy */
             Vault vault = {0};
+            int sess_hit = 0;
+            if (want_vault && session_id[0]) sess_hit = session_vault_load(session_id, &vault);
             Vault *vp = want_vault ? &vault : NULL;
+            size_t audit_tok = 0, audit_sp = 0;
+            uint32_t audit_cats = 0;
             SB out2 = {0};
             size_t pos = 0;
             for (size_t i = 0; i < w.nf; i++) {
+                audit_tok += docs[i].tk.n;
                 sb_put(&out2, w.s + pos, w.f[i].vs - pos);
                 sb_str(&out2, "\"");
                 if (ch[i]) {
-                    if (ao[i]) {
+                    if (ao[i] && !g_has_rules) {
                         json_encode_sb(&out2, docs[i].txt, docs[i].len);
                     } else {
-                        Span *sp = malloc((docs[i].tk.n + 1) * sizeof *sp);
-                        size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
-                        SB masked = {0};
-                        mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
-                        json_encode_sb(&out2, masked.p, masked.n);
-                        free(masked.p); free(sp);
+                        Span *sp = malloc((docs[i].tk.n + 65) * sizeof *sp);
+                        size_t ns = ao[i] ? rules_apply(docs[i].txt, docs[i].len, sp, 0, docs[i].tk.n + 64)
+                                          : doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
+                        audit_sp += ns;
+                        for (size_t s = 0; s < ns; s++) audit_cats |= (1u << sp[s].cat);
+                        if (ns == 0) {
+                            json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                        } else {
+                            SB masked = {0};
+                            mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
+                            json_encode_sb(&out2, masked.p, masked.n);
+                            free(masked.p);
+                        }
+                        free(sp);
                     }
                 } else if (!docs[i].lp) {
                     if (allow_cache_write) seg_cache_put(docs[i].tk.id, docs[i].tk.n, NULL, 1, NULL);
-                    json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                    if (!g_has_rules) {
+                        json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                    } else {
+                        Span *sp = malloc((docs[i].tk.n + 65) * sizeof *sp);
+                        size_t ns = rules_apply(docs[i].txt, docs[i].len, sp, 0, docs[i].tk.n + 64);
+                        audit_sp += ns;
+                        for (size_t s = 0; s < ns; s++) audit_cats |= (1u << sp[s].cat);
+                        if (ns == 0) {
+                            json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                        } else {
+                            SB masked = {0};
+                            mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
+                            json_encode_sb(&out2, masked.p, masked.n);
+                            free(masked.p);
+                        }
+                        free(sp);
+                    }
                 } else {
                     size_t tn = docs[i].tk.n;
                     uint8_t s_lab[512];
@@ -4581,15 +4983,23 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                         if (!is_ao) lp_cat_scores(docs[i].lp, tn, sc8);
                         seg_cache_put(docs[i].tk.id, tn, lab, is_ao, sc8);
                     }
-                    if (is_ao) {
+                    if (is_ao && !g_has_rules) {
                         json_encode_sb(&out2, docs[i].txt, docs[i].len);
                     } else {
-                        Span *sp = malloc((tn + 1) * sizeof *sp);
-                        size_t ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
-                        SB masked = {0};
-                        mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
-                        json_encode_sb(&out2, masked.p, masked.n);
-                        free(masked.p); free(sp);
+                        Span *sp = malloc((tn + 65) * sizeof *sp);
+                        size_t ns = is_ao ? rules_apply(docs[i].txt, docs[i].len, sp, 0, tn + 64)
+                                          : doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
+                        audit_sp += ns;
+                        for (size_t s = 0; s < ns; s++) audit_cats |= (1u << sp[s].cat);
+                        if (ns == 0) {
+                            json_encode_sb(&out2, docs[i].txt, docs[i].len);
+                        } else {
+                            SB masked = {0};
+                            mask_doc_spans_vault_sb(docs[i].txt, docs[i].len, sp, ns, vp, &masked);
+                            json_encode_sb(&out2, masked.p, masked.n);
+                            free(masked.p);
+                        }
+                        free(sp);
                     }
                     if (tn > 512) free(lab);
                 }
@@ -4597,6 +5007,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                 pos = w.f[i].ve;
             }
             sb_put(&out2, w.s + pos, w.n - pos);
+            if (want_vault && session_id[0]) session_vault_save(session_id, &vault);
             if (is_proxy) {
 #if defined(PF_PROXY)
                 proxy_forward_and_rehydrate(fd, path, req.p, hdr_end, out2.p, out2.n, &vault);
@@ -4618,6 +5029,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                 }
                 http_send(fd, "200 OK", out2.p, out2.n);
             }
+            audit_log_write(path, w.nf, audit_tok, audit_sp, audit_cats, sess_hit, now_ms() - t_req0);
             free(out2.p);
             vault_free(&vault);
         } else {
@@ -4627,6 +5039,8 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             bq_st.decisions += w.nf;
             pthread_mutex_unlock(&bq_mu);
             static const char *TIER_NAME[4] = {"cache", "ane", "ane_direct", "moe"};
+            size_t audit_tok = 0, audit_sp = 0;
+            uint32_t audit_cats = 0;
             SB out2 = {0};
             char hdr_id[96];
             int hn = snprintf(hdr_id, sizeof hdr_id,
@@ -4634,6 +5048,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                               ad->mode == 1 ? "modr" : "dec", (unsigned long long)seq);
             sb_put(&out2, hdr_id, (size_t)hn);
             for (size_t i = 0; i < w.nf; i++) {
+                audit_tok += docs[i].tk.n;
                 if (i) sb_str(&out2, ",");
                 uint32_t cat_mask = 0;
                 float *sc8 = cs + i * NCAT;
@@ -4641,9 +5056,10 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                 size_t ns = 0;
                 int has_sp = 0;
                 if (ch[i]) {
-                    if (!ao[i]) {
-                        sp = malloc((docs[i].tk.n + 1) * sizeof *sp);
-                        ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
+                    if (!ao[i] || g_has_rules) {
+                        sp = malloc((docs[i].tk.n + 65) * sizeof *sp);
+                        ns = ao[i] ? rules_apply(docs[i].txt, docs[i].len, sp, 0, docs[i].tk.n + 64)
+                                   : doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, ct[i], sp);
                         has_sp = 1;
                         for (size_t s = 0; s < ns; s++) {
                             cat_mask |= (1u << sp[s].cat);
@@ -4660,11 +5076,15 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                     for (size_t t = 0; t < tn; t++) if (lab[t]) { is_ao = 0; break; }
                     lp_cat_scores(docs[i].lp, tn, sc8);
                     if (allow_cache_write) seg_cache_put(docs[i].tk.id, tn, lab, is_ao, sc8);
-                    if (!is_ao) {
-                        sp = malloc((tn + 1) * sizeof *sp);
-                        ns = doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
+                    if (!is_ao || g_has_rules) {
+                        sp = malloc((tn + 65) * sizeof *sp);
+                        ns = is_ao ? rules_apply(docs[i].txt, docs[i].len, sp, 0, tn + 64)
+                                   : doc_spans_from_labels(docs[i].txt, docs[i].len, &docs[i].tk, lab, sp);
                         has_sp = 1;
-                        for (size_t s = 0; s < ns; s++) cat_mask |= (1u << sp[s].cat);
+                        for (size_t s = 0; s < ns; s++) {
+                            cat_mask |= (1u << sp[s].cat);
+                            if (sc8[sp[s].cat] < 0.5f) sc8[sp[s].cat] = 0.999f;
+                        }
                     }
                     if (tn > 512) free(lab);
                 } else {
@@ -4673,7 +5093,18 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
                         if (sc8[c] >= 0.5f) cat_mask |= (1u << c);
                     if (allow_cache_write && cat_mask == 0)
                         seg_cache_put(docs[i].tk.id, docs[i].tk.n, NULL, 1, sc8);
+                    if (g_has_rules) {
+                        sp = malloc((docs[i].tk.n + 65) * sizeof *sp);
+                        ns = rules_apply(docs[i].txt, docs[i].len, sp, 0, docs[i].tk.n + 64);
+                        has_sp = 1;
+                        for (size_t s = 0; s < ns; s++) {
+                            cat_mask |= (1u << sp[s].cat);
+                            if (sc8[sp[s].cat] < 0.5f) sc8[sp[s].cat] = 0.999f;
+                        }
+                    }
                 }
+                audit_sp += ns;
+                audit_cats |= cat_mask;
                 int flagged = (cat_mask != 0);
                 sb_str(&out2, "{\"flagged\":");
                 sb_str(&out2, flagged ? "true" : "false");
@@ -4731,6 +5162,7 @@ static int http_handle(int fd, int use_argmax, SB *carry) {
             }
             sb_str(&out2, "]}");
             http_send(fd, "200 OK", out2.p, out2.n);
+            audit_log_write(path, w.nf, audit_tok, audit_sp, audit_cats, 0, now_ms() - t_req0);
             free(out2.p);
         }
         for (size_t i = 0; i < w.nf; i++) { free(ct[i]); doc_free(&docs[i]); }
@@ -4801,10 +5233,10 @@ static void par_dec_fn(void *ctx, size_t b) {
             sb_put(&o, x->txt, x->len); sb_put(&o, "\n", 1);
         } else {
             Span s_sp[512];
-            Span *sp = x->tk.n < 512 ? s_sp : malloc((x->tk.n + 1) * sizeof *sp);
+            Span *sp = (x->tk.n < 448 && !g_has_rules) ? s_sp : malloc((x->tk.n + 65) * sizeof *sp);
             size_t ns = doc_spans(x->txt, x->len, &x->tk, x->lp, c->use_argmax, sp);
             format_doc_sb(&o, x->txt, x->len, sp, ns, c->json);
-            if (x->tk.n >= 512) free(sp);
+            if (sp != s_sp) free(sp);
         }
     }
     c->out[b] = o;
@@ -4966,6 +5398,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[a], "-j") || !strcmp(argv[a], "--json")) json = 1;
         else if (!strcmp(argv[a], "--vault")) vault_cli = 1;
         else if (!strcmp(argv[a], "--upstream") && a + 1 < argc) g_upstream = argv[++a];
+        else if (!strcmp(argv[a], "--rules") && a + 1 < argc) rules_load(argv[++a]);
+        else if (!strcmp(argv[a], "--session-ttl") && a + 1 < argc) { g_session_ttl_s = atoi(argv[++a]); if (g_session_ttl_s < 0) g_session_ttl_s = 0; }
+        else if (!strcmp(argv[a], "--audit-log") && a + 1 < argc) {
+            g_audit_fp = fopen(argv[++a], "ab");
+            if (!g_audit_fp) die("cannot open --audit-log path");
+        }
         else if (!strcmp(argv[a], "--argmax")) use_argmax = 1;
         else if (!strcmp(argv[a], "--stats")) stats = 1;
         else if (!strcmp(argv[a], "--dump-logprobs")) dump = 1;
